@@ -11061,6 +11061,11 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		    !kms_dev)
 			return -ENODEV;
 		mutex_lock(&kms_dev->commit_lock);
+		if (kms_is_evo(kms_dev)) {
+			mutex_unlock(&kms_dev->commit_lock);
+			kms_close_device(kms_dev);
+			return -EOPNOTSUPP;
+		}
 		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
 		    !kms_dev->cursor_ready[req[2]]) {
 			mutex_unlock(&kms_dev->commit_lock);
@@ -11219,6 +11224,11 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	if (!nv_rs_modeset_get_device_info(f, req[0], NULL, NULL, NULL, &kms_dev) || !kms_dev)
 		return -ENODEV;
 	mutex_lock(&kms_dev->commit_lock);
+	if (kms_is_evo(kms_dev)) {
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
+		return -EOPNOTSUPP;
+	}
 	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
 		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
