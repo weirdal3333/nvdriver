@@ -397,6 +397,7 @@ struct nv_rs_drm_crtc {
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
 	struct drm_pending_vblank_event *pending_event;
+	struct drm_framebuffer *active_fb;
 	struct drm_framebuffer *recovery_fb;
 	struct nv_rs_kms_head_commit recovery_commit;
 	bool recovery_active;
@@ -441,6 +442,7 @@ struct nv_rs_drm_device {
 	struct file *active_master_filp;
 	atomic_t master_pid;
 	atomic64_t master_start_time;
+	bool suspended;
 	u64 modifiers[8];
 	struct nv_rs_drm_crtc crtcs[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
@@ -4265,6 +4267,23 @@ static void nv_rs_crtc_complete_failed_event_locked(
 	drm_crtc_send_vblank_event(crtc, ev);
 }
 
+static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
+				     struct drm_framebuffer *new_fb)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct drm_framebuffer *old_fb;
+	unsigned long flags;
+
+	if (new_fb)
+		drm_framebuffer_get(new_fb);
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	old_fb = nv_crtc->active_fb;
+	nv_crtc->active_fb = new_fb;
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	if (old_fb)
+		drm_framebuffer_put(old_fb);
+}
+
 static void nv_rs_crtc_recovery_work(struct work_struct *work)
 {
 	struct nv_rs_drm_crtc *nv_crtc =
@@ -4283,7 +4302,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 
 	kms = nv_rs_kms_enter(nv_dev, &idx);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
-	if (!nv_crtc->recovery_active || !kms || nv_dev->removing) {
+	if (!nv_crtc->recovery_active || !kms ||
+	    nv_dev->removing || READ_ONCE(nv_dev->suspended)) {
 		nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
 		nv_rs_crtc_complete_failed_event_locked(
 			crtc, ev, nv_dev->removing ? -ENODEV : -ECANCELED);
@@ -4302,6 +4322,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 
 	rc = nv_kms.commit_head(kms, &commit);
 	nv_rs_kms_exit(idx);
+	if (rc == 0)
+		nv_rs_crtc_set_active_fb(nv_crtc, held_fb);
 	if (held_fb)
 		drm_framebuffer_put(held_fb);
 
@@ -4323,7 +4345,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 			drm_framebuffer_put(drop_fb);
 		return;
 	}
-	if (attempt < NV_RS_EVO_RECOVERY_MAX_ATTEMPTS && !nv_dev->removing) {
+	if (attempt < NV_RS_EVO_RECOVERY_MAX_ATTEMPTS &&
+	    !nv_dev->removing && !READ_ONCE(nv_dev->suspended)) {
 		schedule_delayed_work(&nv_crtc->recovery_work, msecs_to_jiffies(16));
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		return;
@@ -4392,7 +4415,9 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 				break;
 			usleep_range(1000, 2000);
 		}
-		if (rc != 0)
+		if (rc == 0)
+			nv_rs_crtc_set_active_fb(nv_crtc, NULL);
+		else
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
@@ -4637,6 +4662,8 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				usleep_range(1000, 2000);
 			}
 			if (commit_rc == 0) {
+				if (is_phys_evo)
+					nv_rs_crtc_set_active_fb(nv_crtc, (ps && ps->fb) ? ps->fb : NULL);
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -4651,7 +4678,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		mutex_unlock(&nv_crtc->cursor_lock);
 	}
 
-	if (is_phys_evo && commit_rc != 0) {
+	if (is_phys_evo && commit_rc != 0 && !nv_dev->removing && !READ_ONCE(nv_dev->suspended)) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_framebuffer *new_fb = (ps && ps->fb) ? ps->fb : NULL;
 		struct drm_framebuffer *old_fb = NULL;
@@ -5282,8 +5309,10 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (nv_dev->mode_config_inited) {
 		u32 i;
 
-		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
+			nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL);
+		}
 		drm_kms_helper_poll_fini(dev);
 		drm_mode_config_cleanup(dev);
 		nv_dev->mode_config_inited = false;
@@ -5654,8 +5683,17 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_poll_disable(nv_dev->dev);
+		if (nv_dev->gpu_id == gpu_id) {
+			u32 i;
+
+			WRITE_ONCE(nv_dev->suspended, true);
+			if (nv_dev->mode_config_inited) {
+				for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
+					nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
+			}
+			if (modeset && nv_dev->dev)
+				drm_kms_helper_poll_disable(nv_dev->dev);
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
 }
@@ -5666,9 +5704,12 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
-			drm_kms_helper_poll_enable(nv_dev->dev);
-			drm_kms_helper_hotplug_event(nv_dev->dev);
+		if (nv_dev->gpu_id == gpu_id) {
+			WRITE_ONCE(nv_dev->suspended, false);
+			if (modeset && nv_dev->dev) {
+				drm_kms_helper_poll_enable(nv_dev->dev);
+				drm_kms_helper_hotplug_event(nv_dev->dev);
+			}
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
