@@ -135,22 +135,19 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         // Stock 580.178.04 on GM107 lists NVA0B0 (decoder) and NVC0B7 (encoder).
         0xc3b0 if arch[0] == 0x110 && arch[1] == 7 => Some(0xa0b0),
         0xc3b7 if arch[0] == 0x110 && arch[1] == 7 => Some(0xc0b7),
+        // Other Maxwell (GM108/GM20x) video objects need an MMU v1 context mapping that
+        // `video_object_alloc` does not implement on this branch; do not advertise them.
+        0xc3b0 | 0xc3b7 if matches!(family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) => None,
         // Only map the media classes through the chip profile for families whose channel
-        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
-        // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
-        // 0xc1b0/0xc1b7 under the profile, which their allocator does not accept (#1894).
+        // allocation path accepts those IDs (Turing and later). On Kepler/Pascal,
+        // keep the previous pass-through IDs: GP100 advertises 0xc1b0/0xc1b7 under the
+        // profile, which its allocator does not accept (#1894).
         0xc3b0 => match family {
-            ArchFamily::Kepler
-            | ArchFamily::Maxwell1
-            | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => Some(class),
+            ArchFamily::Kepler | ArchFamily::Pascal => Some(class),
             _ => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
         },
         0xc3b7 => match family {
-            ArchFamily::Kepler
-            | ArchFamily::Maxwell1
-            | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => Some(class),
+            ArchFamily::Kepler | ArchFamily::Pascal => Some(class),
             _ => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
         },
         other => Some(other),
@@ -431,11 +428,18 @@ mod tests {
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
                 continue;
             }
+            if matches!(
+                profile.family,
+                crate::gpu::chip_arch::ArchFamily::Maxwell1
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
+            ) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
+                continue;
+            }
             let legacy = matches!(
                 profile.family,
                 crate::gpu::chip_arch::ArchFamily::Kepler
-                    | crate::gpu::chip_arch::ArchFamily::Maxwell1
-                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
                     | crate::gpu::chip_arch::ArchFamily::Pascal
             );
             let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
