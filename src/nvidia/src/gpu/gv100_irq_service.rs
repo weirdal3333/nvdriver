@@ -282,7 +282,7 @@ impl PgraphExceptionSummary {
     ///   SM0/SM1 `HWW_GLOBAL_ESR` bits (`MULTIPLE_WARP_ERRORS | ERROR_IN_TRAP`);
     /// - `None` for benign/correctable exceptions (e.g. corrected SM/GPC/FECS ECC SBEs).
     pub const fn fatal_xid_code(self) -> Option<u32> {
-        if self.exception == u32::MAX {
+        if crate::gpu::bar0_poll::is_pri_fault_word(self.exception) {
             return None;
         }
         if self.sm_ecc_uncorrected != 0 {
@@ -3310,6 +3310,25 @@ mod tests {
         assert_eq!(
             summary2.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
+        );
+    }
+
+    #[test]
+    fn fatal_xid_code_rejects_pri_fault_words() {
+        for word in [u32::MAX, 0xbadf_0001, 0xbad0_0100] {
+            let summary = PgraphExceptionSummary {
+                exception: word,
+                ..PgraphExceptionSummary::default()
+            };
+            assert_eq!(summary.fatal_xid_code(), None, "word={word:#x}");
+        }
+        let valid = PgraphExceptionSummary {
+            exception: 0x0000_0100,
+            ..PgraphExceptionSummary::default()
+        };
+        assert_eq!(
+            valid.fatal_xid_code(),
+            Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
         );
     }
 }
