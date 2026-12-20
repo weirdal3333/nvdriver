@@ -16534,12 +16534,19 @@ where
         0x41_be00,
     ] {
         match read32(ctx, r) {
-            Ok(v) if !is_pri_fault_word(v) => {
+            Ok(v) if v == u32::MAX => {
+                esr_ok = false;
+            }
+            Ok(v) if is_pri_fault_word(v) => {
+                // Absent/broadcast PRI decode word on live GM200 silicon: skip the
+                // write without withholding PGRAPH_INTR bit 21 ack (which would storm).
+            }
+            Ok(v) => {
                 if write32(ctx, r, v | 0x4000_0000).is_err() {
                     esr_ok = false;
                 }
             }
-            _ => {
+            Err(()) => {
                 esr_ok = false;
             }
         }

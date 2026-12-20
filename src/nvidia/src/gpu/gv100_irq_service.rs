@@ -316,7 +316,7 @@ impl PgraphExceptionSummary {
 
 fn rmw_hww_reset_bit30(io: &mut impl RegisterIo, reg: u32) -> Result<(), NvStatus> {
     let v = io.read32(reg)?;
-    if v != u32::MAX {
+    if !crate::gpu::bar0_poll::is_pri_fault_word(v) {
         io.write32(reg, v | PGRAPH_HWW_RESET_BIT30)?;
     }
     Ok(())
@@ -396,12 +396,14 @@ fn read_required_snapshot_reg(
     Ok(v)
 }
 
-/// Reads an optional fault-classification/diagnostic register. I/O errors and bus-error
-/// all-ones words (`0xffff_ffff`) map to `0` so auxiliary SM ECC/global-ESR sampling never
-/// turns a usable snapshot into `CaptureFailed` or suppresses GR0 reset eligibility.
+/// Reads an optional fault-classification/diagnostic register. I/O errors and PRI
+/// fault/bus-error words (`0xffff_ffff`, `0xbad0_xxxx`, `0xbadf_xxxx`) map to `0` so
+/// auxiliary SM ECC/global-ESR sampling on architectures that do not implement GV100
+/// offsets (e.g. Maxwell GM200) never turns a usable snapshot into `CaptureFailed` or
+/// fabricates bogus Xid 48/13 bits.
 fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
     let v = io.read32(reg).unwrap_or(0);
-    if v == u32::MAX {
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
         0
     } else {
         v
@@ -410,6 +412,37 @@ fn read_optional_snapshot_reg(io: &mut impl RegisterIo, reg: u32) -> u32 {
 
 const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
+}
+
+/// Reads a topology- or architecture-dependent per-TPC snapshot register (`base + 0x508`,
+/// GP10x `base + 0x648`, GV100 `base + 0x730`/`0x7b0`). A `0xbad*` PRI decode fault
+/// indicates a floorswept/absent TPC (e.g. `tpc >= 4` on GM200), an unimplemented GV100
+/// SM offset, or a post-MMU-fault GP10x SM PRI error and maps to `0`, whereas PCI I/O
+/// errors and all-ones (`0xffff_ffff`) bus-loss readbacks still fail closed with
+/// `CaptureFailed` when `strict_capture` is enabled.
+fn read_tpc_snapshot_reg(
+    io: &mut impl RegisterIo,
+    reg: u32,
+    strict_capture: bool,
+) -> Result<u32, PgraphClearPhaseError> {
+    if !strict_capture {
+        let v = io.read32(reg).unwrap_or(0);
+        return Ok(if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+            0
+        } else {
+            v
+        });
+    }
+    let v = io
+        .read32(reg)
+        .map_err(PgraphClearPhaseError::CaptureFailed)?;
+    if v == u32::MAX {
+        return Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)));
+    }
+    if crate::gpu::bar0_poll::is_pri_fault_word(v) {
+        return Ok(0);
+    }
+    Ok(v)
 }
 
 fn clear_pgraph_exceptions_impl(
@@ -460,9 +493,9 @@ fn clear_pgraph_exceptions_impl(
                     // purely optional refinement and must never turn a usable fatal
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
-                    let tpc_ex = read_required_snapshot_reg(io, base + 0x508, strict_tpc)?;
+                    let tpc_ex = read_tpc_snapshot_reg(io, base + 0x508, strict_tpc)?;
                     if tpc_ex != 0 && gp10x {
-                        let warp = read_required_snapshot_reg(
+                        let warp = read_tpc_snapshot_reg(
                             io,
                             base + GP10X_SM_HWW_WARP_ESR,
                             strict_tpc,
@@ -538,8 +571,8 @@ fn clear_pgraph_exceptions_impl(
                         // Re-evaluate after uncorrectable SM ECC capture so same-TPC warp
                         // reads also stay tolerant once fatal Xid 48 evidence is present.
                         let strict_warp = strict_capture && out.fatal_xid_code().is_none();
-                        let sm0_warp = read_required_snapshot_reg(io, base + 0x730, strict_warp)?;
-                        let sm1_warp = read_required_snapshot_reg(io, base + 0x7b0, strict_warp)?;
+                        let sm0_warp = read_tpc_snapshot_reg(io, base + 0x730, strict_warp)?;
+                        let sm1_warp = read_tpc_snapshot_reg(io, base + 0x7b0, strict_warp)?;
                         let w0 = sm0_warp & 0x0000_ffff;
                         let w1 = sm1_warp & 0x0000_ffff;
                         let w = if w0 != 0 { w0 } else { w1 };
@@ -3329,6 +3362,48 @@ mod tests {
         assert_eq!(
             valid.fatal_xid_code(),
             Some(crate::gpu::rc_recovery::xid::GR_EXCEPTION)
+        );
+    }
+
+    #[test]
+    fn clear_pgraph_exceptions_tolerates_gm200_absent_tpc_and_gv100_sm_pri_words() {
+        let mut gpu = FakeGpu::new();
+        gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        gpu.set(PGRAPH_EXCEPTION1, 1 << 0);
+        gpu.set(FECS_CURRENT_CTX, 0x8000_0770);
+        // Active GM200 TPC0 reports a GPC exception, while GV100-only SM offsets
+        // and floorswept/absent TPCs 4..6 return `0xbadf_1000` PRI decode words.
+        let tpc0 = 0x0050_4000u32;
+        gpu.set(tpc0 + 0x508, 1);
+        for off in [
+            0x358u32, 0x36c, 0x614, 0x624, 0x638, 0x64c, 0x730, 0x734, 0x7b0, 0x7b4,
+        ] {
+            gpu.set(tpc0 + off, 0xbadf_1000);
+        }
+        for tpc in 4..7u32 {
+            gpu.set(0x0050_4000 + tpc * 0x800 + 0x508, 0xbadf_1000);
+        }
+        let mut summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut gpu, false, &mut summary),
+            Ok(())
+        );
+        assert_eq!(summary.exception, PGRAPH_EX_GPC);
+        assert_eq!(summary.sm_ecc_uncorrected, 0);
+        assert_eq!(summary.sm_global_esr_fatal, 0);
+        assert_eq!(summary.warp_esr, 0);
+        assert_eq!(summary.fatal_xid_code(), None);
+
+        // All-ones (PCIe bus loss) on a TPC scan register must still fail closed.
+        let mut lost = FakeGpu::new();
+        lost.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+        lost.set(PGRAPH_EXCEPTION1, 1 << 0);
+        lost.set(FECS_CURRENT_CTX, 0x8000_0770);
+        lost.set(0x0050_4000 + 4 * 0x800 + 0x508, u32::MAX);
+        let mut lost_summary = PgraphExceptionSummary::default();
+        assert_eq!(
+            clear_pgraph_exceptions_capturing(&mut lost, false, &mut lost_summary),
+            Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         );
     }
 }
