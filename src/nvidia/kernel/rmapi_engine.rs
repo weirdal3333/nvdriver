@@ -11168,7 +11168,7 @@ impl LiveEngine {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
-            self.clear_pfifo_pbdma_intrs_inner(false);
+            let _ = self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal(), false);
             let bus_ok = self.flush_bus_checked().is_ok();
             let restored = self.restore_runlist_after_rc(0, orig_disabled);
             let preempt = self.rd32(TSG_PREEMPT_REG);
@@ -15623,7 +15623,7 @@ impl Engine for LiveEngine {
                 let rl_bit = 1u32 << (rl & 31);
                 let sched = self.rd32(SCHED_DISABLE_REG);
                 self.wr32(SCHED_DISABLE_REG, sched | rl_bit);
-                self.clear_pfifo_pbdma_intrs_inner(false);
+                let _ = self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal(), false);
                 let clear = rl_bit & !self.hbm_sched_held();
                 self.wr32(SCHED_DISABLE_REG, (sched | rl_bit) & !clear);
                 self.flush_bus();
