@@ -675,13 +675,19 @@ fn write_cwd_pd_tables<I: Io>(
     }
 }
 
+/// Read-modify-write a GM200 PGRAPH register, skipping the write on a `0xbad*`
+/// PRI fault word — which live GM200/GTX 980 Ti silicon can return for
+/// broadcast or unimplemented PGRAPH offsets — while still failing closed
+/// (`TIMEOUT`) on an all-ones (`0xffff_ffff`) bus-loss readback.
 #[inline]
-fn rmw32_required<I: Io>(io: &mut I, offset: u32, clear_mask: u32, set_mask: u32) -> NvStatus {
+fn rmw32_gm200<I: Io>(io: &mut I, offset: u32, clear_mask: u32, set_mask: u32) -> NvStatus {
     let v = io.read32(offset);
-    if is_pri_error(v) {
+    if v == u32::MAX {
         return TIMEOUT;
     }
-    io.write32(offset, (v & !clear_mask) | set_mask);
+    if !is_pri_error(v) {
+        io.write32(offset, (v & !clear_mask) | set_mask);
+    }
     NvStatus::OK
 }
 
@@ -841,7 +847,7 @@ pub fn program_global_ctx_buffers_gm200<I: Io>(
         (0x41_8c6c, 0x1),
         (0x41_9c00, 0x8),
     ] {
-        let st = rmw32_required(io, reg, 0, set_mask);
+        let st = rmw32_gm200(io, reg, 0, set_mask);
         if st != NvStatus::OK {
             return st;
         }
@@ -928,10 +934,12 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) ->
     // PPC(0,0)+0x18 |= 1, GPC tile-local map (`0x418980..`), per-GPC ZCULL/TPCM counts & share
     // (`gpc+0x910/0x914/0x918`, `0x41bfd4`), and GPC_BROADCAST+0x1d0.
     let p0 = io.read32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18);
-    if is_pri_error(p0) {
+    if p0 == u32::MAX {
         return TIMEOUT;
     }
-    io.write32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18, p0 | 1);
+    if !is_pri_error(p0) {
+        io.write32(GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18, p0 | 1);
+    }
     let tile_words = (n as usize).div_ceil(8);
     let mut entry = 0usize;
     for wi in 0..tile_words {
@@ -957,11 +965,10 @@ pub fn program_tile_map_gm200<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) ->
         io.write32(gpc_base + 0x910, (n & 0x1ff) | ((cnt & 0xf) << 16));
         io.write32(gpc_base + 0x918, share);
         let c50 = io.read32(gpc_base + 0xc50);
-        if is_pri_error(c50) {
-            if cnt > 0 {
-                return TIMEOUT;
-            }
-        } else {
+        if c50 == u32::MAX {
+            return TIMEOUT;
+        }
+        if !is_pri_error(c50) {
             fs_1d0 |= (c50 & 0xf) << ((4 * gpc) & 31);
         }
     }
@@ -1591,7 +1598,7 @@ fn replay_init_lists_impl<I: Io>(
             (0x41_8e4c, 0, 0x7000_0000),
             (0x40_8840, 3, 0),
         ] {
-            let st = rmw32_required(io, reg, clear_mask, set_mask);
+            let st = rmw32_gm200(io, reg, clear_mask, set_mask);
             if st != NvStatus::OK {
                 return (st, 47);
             }
@@ -4400,28 +4407,85 @@ mod tests {
             .fold(0u32, |acc, (i, &g)| acc | (u32::from(g & 7) << (i * 5)));
         assert!(gr_asym.writes.contains(&(0x41_8b08, expected_word0)));
 
-        // PRI fault on PPC(0,0)+0x18 propagates TIMEOUT instead of silently skipping enable.
-        struct Ppc0FaultIo(FakeGr);
-        impl Io for Ppc0FaultIo {
+        // On live GM200 silicon, a `0xbad*` PRI word on PPC(0,0)+0x18 skips the
+        // write without aborting golden init, whereas `0xffff_ffff` (bus loss)
+        // still fails closed with TIMEOUT.
+        struct SingleRegOverrideIo {
+            inner: FakeGr,
+            target: u32,
+            value: u32,
+        }
+        impl Io for SingleRegOverrideIo {
             fn read32(&mut self, offset: u32) -> u32 {
-                if offset == GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18 {
-                    0xbadf_1000
+                if offset == self.target {
+                    self.value
                 } else {
-                    self.0.read32(offset)
+                    self.inner.read32(offset)
                 }
             }
             fn write32(&mut self, offset: u32, value: u32) {
-                self.0.write32(offset, value);
+                self.inner.write32(offset, value);
             }
             fn delay_us(&mut self, us: u32) {
-                self.0.delay_us(us);
+                self.inner.delay_us(us);
             }
         }
-        let mut ppc_fault = Ppc0FaultIo(FakeGr::new());
+        let ppc0_reg = GPC_UNICAST_BASE + PPC_IN_GPC_BASE + 0x18;
+        let mut ppc_bad = SingleRegOverrideIo {
+            inner: FakeGr::new(),
+            target: ppc0_reg,
+            value: 0xbadf_1000,
+        };
         assert_eq!(
-            program_tile_map_gm200(&mut ppc_fault, &regions_single),
+            program_tile_map_gm200(&mut ppc_bad, &regions_single),
+            NvStatus::OK
+        );
+        assert!(!ppc_bad.inner.writes.iter().any(|&(r, _)| r == ppc0_reg));
+
+        let mut ppc_ff = SingleRegOverrideIo {
+            inner: FakeGr::new(),
+            target: ppc0_reg,
+            value: u32::MAX,
+        };
+        assert_eq!(
+            program_tile_map_gm200(&mut ppc_ff, &regions_single),
             TIMEOUT
         );
+
+        // Similarly, post-CB broadcast enables in program_global_ctx_buffers_gm200
+        // and step-47 post-init enables (e.g. 0x41_9e00) skip writes on `0xbad*`
+        // PRI fault words while failing closed on `0xffff_ffff`.
+        let mut cb_bad = SingleRegOverrideIo {
+            inner: FakeGr::new(),
+            target: 0x41_980c,
+            value: 0xbadf_1000,
+        };
+        assert_eq!(
+            program_global_ctx_buffers_gm200(&mut cb_bad, &regions_single, &global_cbs),
+            NvStatus::OK
+        );
+        assert!(!cb_bad.inner.writes.iter().any(|&(r, _)| r == 0x41_980c));
+        assert!(cb_bad.inner.writes.iter().any(|&(r, _)| r == 0x41_be08));
+
+        let mut cb_ff = SingleRegOverrideIo {
+            inner: FakeGr::new(),
+            target: 0x41_980c,
+            value: u32::MAX,
+        };
+        assert_eq!(
+            program_global_ctx_buffers_gm200(&mut cb_ff, &regions_single, &global_cbs),
+            TIMEOUT
+        );
+
+        let mut step47_bad = SingleRegOverrideIo {
+            inner: FakeGr::new(),
+            target: 0x41_9e00,
+            value: 0xbadf_1000,
+        };
+        let out_step47 =
+            create_golden_diag_gm200(&mut step47_bad, 0x1_0000_0000, &regions_single, &global_cbs);
+        assert_eq!(out_step47.status, NvStatus::OK);
+        assert!(!step47_bad.inner.writes.iter().any(|&(r, _)| r == 0x41_9e00));
 
         // wait_gr_idle_gm200 checks PMC_ENABLE first and returns OK without reading GR_STATUS
         // when GR is disabled.
