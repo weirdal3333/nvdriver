@@ -310,6 +310,9 @@ static int live_vram_tokens = 0;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
 static int gsp_reg_calls = 0;
+static int vid_heap_alloc_calls = 0;
+static u32 last_vid_heap_attr = 0U;
+static u32 mock_vid_heap_out_format = 0xfeU;
 static bool mock_fail_ctx_alloc = false;
 static bool mock_fail_ctx_bind = false;
 static bool mock_bar1_map_zero_phys = false;
@@ -368,6 +371,32 @@ static u32 kms_rm_alloc_sized(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
     granted_size = (req_size + page - 1ULL) & ~(page - 1ULL);
     memcpy(mp + 0x40, &granted_size, 8);
     memcpy(mp + 0x50, &mock_vram_off, 8);
+    live_rm_mem++;
+    return 0U;
+}
+
+/* Faithful model of NV_ESC_RM_VID_HEAP_CONTROL (NVOS32_FUNCTION_ALLOC_SIZE) for pre-Turing
+ * block-linear VRAM allocations where 0x0040's derive_attrs() strips BLOCK_LINEAR (0x20000). */
+static u32 kms_rm_vid_heap_alloc_vram(u32 h_root, u32 h_parent, u32 h_mem,
+                                      u32 owner_tag, u32 attr, u64 size,
+                                      u64 alignment, u64 *out_size,
+                                      u64 *out_offset, u32 *out_format) {
+    u64 page = 65536ULL;
+    u64 granted_size = (size + page - 1ULL) & ~(page - 1ULL);
+    (void)h_root; (void)h_parent; (void)h_mem; (void)alignment;
+    vid_heap_alloc_calls++;
+    last_alloc_owner = owner_tag;
+    last_vid_heap_attr = attr;
+    if (owner_tag == 0U || owner_tag == 0xffffffffU)
+        return 0x39U;
+    if (size == 0ULL)
+        return 0x1fU;
+    if (out_size)
+        *out_size = granted_size;
+    if (out_offset)
+        *out_offset = mock_vram_off;
+    if (out_format)
+        *out_format = (attr & 0x00020000U) ? mock_vid_heap_out_format : 0U;
     live_rm_mem++;
     return 0U;
 }
@@ -639,6 +668,47 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. Pre-Turing GM200 (generic_page_kind=0xfe, disp_class=0x9570) + block_linear=1:
+     *    must use NV_RM_OP_VID_HEAP_CONTROL with BLOCK_LINEAR (0x20000) so Backing::Video
+     *    gets pte_kind=0xfe (GENERIC_16BX2) instead of 0x0000 from 0x0040 derive_attrs(). */
+    reset_evs();
+    dev.caps.disp_class = 0x9570U;
+    dev.caps.window_channel_class = 0x927cU;
+    dev.caps.generic_page_kind = 0xfeU;
+    vid_heap_alloc_calls = 0;
+    last_vid_heap_attr = 0U;
+    mock_vid_heap_out_format = 0xfeU;
+    mock_vram_off = 0x01000000ULL;
+    mock_static_bar1_limit = 0x10000000ULL;
+    mem = kms_alloc_memory(&dev, size_1080p, 1, 0, 0);
+    if (!mem) return 42;
+    if (vid_heap_alloc_calls != 1 || (last_vid_heap_attr & 0x00020000U) == 0U)
+        return 43;
+    if (!mem->block_linear || !mem->is_vidmem || mem->rm_mem_handle == 0U)
+        return 44;
+    kms_free_memory(&dev, mem);
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
+        return 45;
+
+    /* 9. Pre-Turing block_linear=1 fail-closed on PTE kind mismatch:
+     *    if VID_HEAP_CONTROL returns format=0 instead of 0xfe, h_mem is freed and slot released
+     *    before falling back to nv_rs_modeset_vram_alloc(..., flags=3). */
+    reset_evs();
+    vid_heap_alloc_calls = 0;
+    vram_alloc_calls = 0;
+    mock_vid_heap_out_format = 0U;
+    mem = kms_alloc_memory(&dev, size_1080p, 1, 0, 0);
+    mock_vid_heap_out_format = 0xfeU;
+    if (!mem) return 46;
+    if (vid_heap_alloc_calls != 1 || vram_alloc_calls != 1)
+        return 47;
+    if (find_ev(EV_RM_FREE_MEM) < 0 || live_rm_mem != 1 || live_ida_slots != 1)
+        return 48;
+    kms_free_memory(&dev, mem);
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 ||
+        live_ida_slots != 0 || live_vram_tokens != 0)
+        return 49;
 
     return 0;
 }

@@ -479,9 +479,10 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 
 
 /* Exact rm_kernel_rmapi_op opcodes (580.178.04). */
-#define NV_RM_OP_ALLOC      0x15U
-#define NV_RM_OP_CONTROL    0x36U
-#define NV_RM_OP_DUP_OBJECT 0x37U
+#define NV_RM_OP_ALLOC            0x15U
+#define NV_RM_OP_VID_HEAP_CONTROL 0x20U
+#define NV_RM_OP_CONTROL          0x36U
+#define NV_RM_OP_DUP_OBJECT       0x37U
 
 /* Exact NV0073 control IDs (580.178.04 & 620.73.04 SDK headers). */
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
@@ -726,6 +727,12 @@ struct nv_rm_op_alloc_cmd {
 	u32 flags;
 	u32 status;
 	u32 pad2;
+};
+
+struct nv_rm_op_vid_heap_cmd {
+	u32 op;
+	u32 pad;
+	u64 p_nvos32;
 };
 
 struct nv_rm_op_control_cmd {
@@ -1316,6 +1323,49 @@ static u32 kms_rm_alloc(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
 			void *params)
 {
 	return kms_rm_alloc_sized(h_root, h_parent, h_new, h_class, params, 0);
+}
+
+/* Allocates a RM-owned VIDMEM object via NV_ESC_RM_VID_HEAP_CONTROL (NVOS32_FUNCTION_ALLOC_SIZE)
+ * so callers can preserve NVOS32_ATTR_FORMAT_BLOCK_LINEAR (0x20000) on pre-Turing GPUs where
+ * kernel RM_ALLOC (0x0040) runs memory::derive_attrs() and strips BLOCK_LINEAR. */
+static u32 kms_rm_vid_heap_alloc_vram(u32 h_root, u32 h_parent, u32 h_mem,
+				      u32 owner_tag, u32 attr, u64 size,
+				      u64 alignment, u64 *out_size,
+				      u64 *out_offset, u32 *out_format)
+{
+	struct nv_rm_op_vid_heap_cmd cmd;
+	u8 nvos32[0xb8];
+	u32 func = 2U; /* NVOS32_FUNCTION_ALLOC_SIZE */
+	u32 flags = 0x00004000U | 0x00000080U; /* HANDLE_PROVIDED | ALIGNMENT_HINT */
+	u32 status = 0xffffU;
+
+	memset(&cmd, 0, sizeof(cmd));
+	memset(nvos32, 0, sizeof(nvos32));
+	memcpy(nvos32 + 0x00, &h_root, 4);
+	memcpy(nvos32 + 0x04, &h_parent, 4);
+	memcpy(nvos32 + 0x08, &func, 4);
+	memcpy(nvos32 + 0x14, &status, 4);
+	memcpy(nvos32 + 0x28, &owner_tag, 4);
+	memcpy(nvos32 + 0x2c, &h_mem, 4);
+	memcpy(nvos32 + 0x34, &flags, 4);
+	memcpy(nvos32 + 0x38, &attr, 4);
+	memcpy(nvos32 + 0x58, &size, 8);
+	memcpy(nvos32 + 0x60, &alignment, 8);
+
+	cmd.op = NV_RM_OP_VID_HEAP_CONTROL;
+	cmd.p_nvos32 = (u64)(uintptr_t)nvos32;
+	nv_rs_modeset_op(NULL, &cmd);
+
+	memcpy(&status, nvos32 + 0x14, 4);
+	if (status == 0U) {
+		if (out_size)
+			memcpy(out_size, nvos32 + 0x58, 8);
+		if (out_offset)
+			memcpy(out_offset, nvos32 + 0x68, 8);
+		if (out_format)
+			memcpy(out_format, nvos32 + 0x3c, 4);
+	}
+	return status;
 }
 
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 ctrl_cmd,
@@ -4690,31 +4740,75 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					 (block_linear ? 0x00020000U : 0U); /* CONTIGUOUS | VIDMEM | PAGE_64K | BLOCK_LINEAR */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
+			u64 alloc_vram_size = aligned_size;
+			u64 alloc_vram_off = 0;
+			u32 alloc_pte_kind = req_pte_kind;
 			u32 st;
 
-			memset(mp, 0, sizeof(mp));
-			memcpy(mp + 0x00, &owner_tag, 4);
-			memcpy(mp + 0x08, &alloc_flags, 4);
-			memcpy(mp + 0x18, &alloc_attr, 4);
-			memcpy(mp + 0x20, &req_pte_kind, 4);
-			memcpy(mp + 0x40, &aligned_size, 8);
-			memcpy(mp + 0x48, &req_align, 8);
-			st = kms_rm_alloc_sized(dev->h_client, NV_KMS_H_DEVICE, h_mem, 0x0040U,
-						mp, sizeof(mp));
+			if (block_linear && req_pte_kind != 0U && req_pte_kind != 0x06U) {
+				/* On pre-Turing GPUs (Maxwell/Pascal/Volta, generic_page_kind=0xfe),
+				 * kernel RM_ALLOC for CLASS_VIDEO (0x0040) runs memory::derive_attrs(),
+				 * overwriting attr from NVOS02 flags and stripping BLOCK_LINEAR (0x20000),
+				 * which produces pitch pte_kind=0 instead of 0xfe and trips PGRAPH
+				 * GPC/PROP RT_STORAGE_TYPE_MISMATCH (0x400) on 3D render targets.
+				 * Use NV_RM_OP_VID_HEAP_CONTROL (NVOS32_FUNCTION_ALLOC_SIZE) so
+				 * BLOCK_LINEAR and pte_kind=0xfe are preserved in RM's Backing::Video. */
+				alloc_pte_kind = 0U;
+				st = kms_rm_vid_heap_alloc_vram(dev->h_client, NV_KMS_H_DEVICE,
+								h_mem, owner_tag, alloc_attr,
+								aligned_size, req_align,
+								&alloc_vram_size, &alloc_vram_off,
+								&alloc_pte_kind);
+			} else {
+				memset(mp, 0, sizeof(mp));
+				memcpy(mp + 0x00, &owner_tag, 4);
+				memcpy(mp + 0x08, &alloc_flags, 4);
+				memcpy(mp + 0x18, &alloc_attr, 4);
+				memcpy(mp + 0x20, &req_pte_kind, 4);
+				memcpy(mp + 0x40, &aligned_size, 8);
+				memcpy(mp + 0x48, &req_align, 8);
+				st = kms_rm_alloc_sized(dev->h_client, NV_KMS_H_DEVICE, h_mem,
+							0x0040U, mp, sizeof(mp));
+				if (st == 0U) {
+					memcpy(&alloc_vram_size, mp + 0x40, 8);
+					memcpy(&alloc_vram_off, mp + 0x50, 8);
+				}
+			}
 			if (st != 0) {
 				ida_free(&dev->fb_slot_ida, slot);
+			} else if (block_linear && req_pte_kind != 0U &&
+				   alloc_pte_kind != req_pte_kind) {
+				if (kms_rm_free_confirmed(dev->h_client, NV_KMS_H_DEVICE, h_mem)) {
+					ida_free(&dev->fb_slot_ida, slot);
+				} else {
+					struct nv_rs_kms_mem_entry *fallback_entry;
+
+					entry->fb_slot = slot;
+					entry->mem.is_vidmem = 1;
+					entry->mem.rm_mem_handle = h_mem;
+					mutex_lock(&nv_rs_kms_lock);
+					list_add_tail(&entry->link, &dev->pending_free_mem_list);
+					mutex_unlock(&nv_rs_kms_lock);
+					fallback_entry = kzalloc(sizeof(*fallback_entry),
+								 GFP_KERNEL);
+					if (!fallback_entry)
+						return NULL;
+					if (!kms_init_mem_entry_sync(fallback_entry)) {
+						kfree(fallback_entry);
+						return NULL;
+					}
+					entry = fallback_entry;
+				}
 			} else {
 				struct nv_rs_modeset_vram_alloc qinfo;
-				u64 vram_size = aligned_size;
-				u64 vram_off = 0;
+				u64 vram_size = alloc_vram_size;
+				u64 vram_off = alloc_vram_off;
 				u64 bar1_phys = 0;
 				u64 bar1_cookie = 0;
 				u64 revoke_epoch = READ_ONCE(dev->bar1_revoke_epoch);
-				u32 pte_kind = req_pte_kind;
+				u32 pte_kind = alloc_pte_kind;
 				bool bar1_ok = false;
 
-				memcpy(&vram_size, mp + 0x40, 8);
-				memcpy(&vram_off, mp + 0x50, 8);
 				if (vram_size < aligned_size)
 					vram_size = aligned_size;
 
