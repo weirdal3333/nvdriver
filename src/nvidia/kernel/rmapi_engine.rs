@@ -5660,6 +5660,9 @@ impl LiveEngine {
             } else {
                 // Retire superseded MapRollback and UnmapClear records for leaves this checked
                 // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                // Also retire address-zero UnmapClear records (from transient PDE-read failures)
+                // whose VA lies in the rewritten range so they cannot pin the PDB or later wipe
+                // the remapped PTE on quiesced teardown.
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
@@ -5667,10 +5670,14 @@ impl LiveEngine {
                             restore.state,
                             PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
                         )
-                        && old_ptes
+                        && (old_ptes
                             .as_slice()
                             .iter()
-                            .any(|e| e.pte_addr == restore.pte_addr))
+                            .any(|e| e.pte_addr == restore.pte_addr)
+                            || (restore.pde0 == 0
+                                && restore.pte_addr == 0
+                                && restore.state == PteRecoveryState::UnmapClear
+                                && (va_base..va_end).contains(&restore.va))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
@@ -5957,6 +5964,9 @@ impl LiveEngine {
             } else {
                 // Retire superseded MapRollback and UnmapClear records for leaves this checked
                 // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                // Also retire address-zero UnmapClear records (from transient PDE-read failures)
+                // whose VA lies in the rewritten range so they cannot pin the PDB or later wipe
+                // the remapped PTE on quiesced teardown.
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
@@ -5964,10 +5974,14 @@ impl LiveEngine {
                             restore.state,
                             PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
                         )
-                        && old_ptes
+                        && (old_ptes
                             .as_slice()
                             .iter()
-                            .any(|e| e.pte_addr == restore.pte_addr))
+                            .any(|e| e.pte_addr == restore.pte_addr)
+                            || (restore.pde0 == 0
+                                && restore.pte_addr == 0
+                                && restore.state == PteRecoveryState::UnmapClear
+                                && (va_base..va_end).contains(&restore.va))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
