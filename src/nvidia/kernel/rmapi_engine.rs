@@ -5658,26 +5658,25 @@ impl LiveEngine {
             } else if let Err(st) = self.flush_tlb_checked(pdb) {
                 err_st = st;
             } else {
-                // Retire superseded MapRollback and UnmapClear records for leaves this checked
-                // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
-                // Also retire address-zero UnmapClear records (from transient PDE-read failures)
-                // whose VA lies in the rewritten range so they cannot pin the PDB or later wipe
-                // the remapped PTE on quiesced teardown.
+                // Retire superseded MapRollback records by exact rewritten leaf PTE address, and
+                // retire superseded UnmapClear records by exact leaf address or remapped VA range
+                // (covering both address-zero PDE-read-failure records and leaf-size changes such
+                // as a demoted 64 KiB big PTE whose address no longer matches small-PTE writes).
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
-                        && matches!(
-                            restore.state,
-                            PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
-                        )
-                        && (old_ptes
-                            .as_slice()
-                            .iter()
-                            .any(|e| e.pte_addr == restore.pte_addr)
-                            || (restore.pde0 == 0
-                                && restore.pte_addr == 0
-                                && restore.state == PteRecoveryState::UnmapClear
-                                && (va_base..va_end).contains(&restore.va))))
+                        && ((restore.state == PteRecoveryState::MapRollback
+                            && old_ptes
+                                .as_slice()
+                                .iter()
+                                .any(|e| e.pte_addr == restore.pte_addr))
+                            || (restore.state == PteRecoveryState::UnmapClear
+                                && (old_ptes
+                                    .as_slice()
+                                    .iter()
+                                    .any(|e| e.pte_addr == restore.pte_addr)
+                                    || (restore.pde0 == 0
+                                        && (va_base..va_end).contains(&restore.va))))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
@@ -5962,26 +5961,25 @@ impl LiveEngine {
             } else if let Err(st) = self.flush_tlb_checked(pdb) {
                 err_st = st;
             } else {
-                // Retire superseded MapRollback and UnmapClear records for leaves this checked
-                // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
-                // Also retire address-zero UnmapClear records (from transient PDE-read failures)
-                // whose VA lies in the rewritten range so they cannot pin the PDB or later wipe
-                // the remapped PTE on quiesced teardown.
+                // Retire superseded MapRollback records by exact rewritten leaf PTE address, and
+                // retire superseded UnmapClear records by exact leaf address or remapped VA range
+                // (covering both address-zero PDE-read-failure records and leaf-size changes such
+                // as a demoted 64 KiB big PTE whose address no longer matches small-PTE writes).
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
-                        && matches!(
-                            restore.state,
-                            PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
-                        )
-                        && (old_ptes
-                            .as_slice()
-                            .iter()
-                            .any(|e| e.pte_addr == restore.pte_addr)
-                            || (restore.pde0 == 0
-                                && restore.pte_addr == 0
-                                && restore.state == PteRecoveryState::UnmapClear
-                                && (va_base..va_end).contains(&restore.va))))
+                        && ((restore.state == PteRecoveryState::MapRollback
+                            && old_ptes
+                                .as_slice()
+                                .iter()
+                                .any(|e| e.pte_addr == restore.pte_addr))
+                            || (restore.state == PteRecoveryState::UnmapClear
+                                && (old_ptes
+                                    .as_slice()
+                                    .iter()
+                                    .any(|e| e.pte_addr == restore.pte_addr)
+                                    || (restore.pde0 == 0
+                                        && (va_base..va_end).contains(&restore.va))))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
@@ -8797,13 +8795,12 @@ impl LiveEngine {
                 let Ok(walk) = mmu_v1::walk_va(restore.va, 16) else {
                     continue;
                 };
-                let Ok(raw_pde) =
-                    self.uvm_read_pde_checked(restore.pdb + u64::from(walk.pde_index) * 8)
-                else {
+                let pde_addr = restore.pdb + u64::from(walk.pde_index) * 8;
+                let Ok(raw_pde) = self.uvm_read_pde_checked(pde_addr) else {
                     continue;
                 };
                 let dec = mmu_v1::decode_pde_multi(raw_pde);
-                let small_addr = match dec.aperture_small {
+                let mut small_addr = match dec.aperture_small {
                     mmu_v1::PdeAperture::Invalid => 0,
                     mmu_v1::PdeAperture::VideoMemory if dec.addr_small != 0 => {
                         dec.addr_small + u64::from(walk.small_pte_index) * 8
@@ -8817,9 +8814,62 @@ impl LiveEngine {
                     }
                     _ => continue,
                 };
-                let small_ok = small_addr == 0 || self.pramin_write64_checked(small_addr, 0).is_ok();
-                let big_ok = big_addr == 0 || self.pramin_write64_checked(big_addr, 0).is_ok();
-                if small_ok && big_ok {
+                let mut target_cleared_by_demote = false;
+                if big_addr != 0 {
+                    let Ok(cur_big) = self.uvm_read_pde_checked(big_addr) else {
+                        continue;
+                    };
+                    if cur_big != 0 {
+                        // Never zero the whole 64 KiB big PTE for a 4 KiB restore record: demote
+                        // the big PTE first so sibling 4 KiB subpages keep their translations.
+                        let chunk_va = restore.va & !0xffff;
+                        match self.demote_v1_big_pte_for_partial_unmap(
+                            restore.pdb,
+                            pde_addr,
+                            dec,
+                            chunk_va,
+                            big_addr,
+                            cur_big,
+                            restore.va,
+                            restore.va + 0x1000,
+                            0,
+                        ) {
+                            Ok(true) => {
+                                target_cleared_by_demote = true;
+                                if let Ok(new_raw) = self.uvm_read_pde_checked(pde_addr) {
+                                    let new_dec = mmu_v1::decode_pde_multi(new_raw);
+                                    if new_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                                        && new_dec.addr_small != 0
+                                    {
+                                        small_addr = new_dec.addr_small
+                                            + u64::from(walk.small_pte_index) * 8;
+                                    }
+                                }
+                            }
+                            Ok(false) => {
+                                if small_addr == 0 {
+                                    let Ok(new_raw) = self.uvm_read_pde_checked(pde_addr) else {
+                                        continue;
+                                    };
+                                    let new_dec = mmu_v1::decode_pde_multi(new_raw);
+                                    if new_dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
+                                        && new_dec.addr_small != 0
+                                    {
+                                        small_addr = new_dec.addr_small
+                                            + u64::from(walk.small_pte_index) * 8;
+                                    } else {
+                                        continue;
+                                    }
+                                }
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                }
+                let small_ok = target_cleared_by_demote
+                    || small_addr == 0
+                    || self.pramin_write64_checked(small_addr, 0).is_ok();
+                if small_ok {
                     let slot = &mut self.failed_pte_restores.as_mut_slice()[index];
                     slot.pte_addr = if small_addr != 0 { small_addr } else { big_addr };
                     slot.state = PteRecoveryState::AwaitingInvalidation;
