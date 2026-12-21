@@ -1478,20 +1478,20 @@ impl SysmemPageTree {
     }
 
     /// Validates that `count` 8-byte entries starting at `offset` are 8-byte aligned and fit
-    /// within one 4 KiB page-table page (`all-or-nothing`, matching stock `580.178.04`
-    /// `uvm_mmu.c:328-334` and sysmem `nv_rs_uvm_store64_batch_for_dev`).
+    /// within the page-table allocation (`table_bytes`, 4 KiB for V2/V3 tables and up to 256 KiB
+    /// for Maxwell V1 tables; all-or-nothing, matching stock `580.178.04` `uvm_mmu.c:328-334`).
     #[inline]
-    fn table_batch_range_valid(offset: u32, count: u32) -> bool {
+    fn table_batch_range_valid(table_bytes: u32, offset: u32, count: u32) -> bool {
         (offset & 7) == 0
             && count
                 .checked_mul(8)
                 .and_then(|bytes| offset.checked_add(bytes))
-                .is_some_and(|end| end <= 0x1000)
+                .is_some_and(|end| end <= table_bytes)
     }
 
-    /// Validates a 4 KiB VIDMEM table range and live allocator generation once per write/batch.
+    /// Validates a VIDMEM table range and live allocator generation once per write/batch.
     fn vid_write_area(&self, page: &PtPage, offset: u32, count: u32) -> Option<&VidArea> {
-        if !Self::table_batch_range_valid(offset, count) {
+        if !Self::table_batch_range_valid(page.bytes, offset, count) {
             return None;
         }
         self.vid.as_ref().filter(|area| {
@@ -1570,13 +1570,13 @@ impl SysmemPageTree {
                 vid_pt_wr64_batch(w, phys, vals)
             });
         }
-        if !Self::table_batch_range_valid(first_offset, count) {
+        if !Self::table_batch_range_valid(page.bytes, first_offset, count) {
             return false;
         }
-        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table block;
         // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
-        // `[first_offset, first_offset + count * 8)` fits in 4 KiB; `vals` is valid for `count`
-        // `u64`s across the synchronous C call.
+        // `[first_offset, first_offset + count * 8)` fits in `page.bytes`; `vals` is valid for
+        // `count` `u64`s across the synchronous C call.
         unsafe {
             nv_rs_uvm_write64_batch_block_for_dev(
                 self.dev,
@@ -1606,12 +1606,12 @@ impl SysmemPageTree {
                 vid_pt_zero64_batch(w, phys, count)
             });
         }
-        if !Self::table_batch_range_valid(first_offset, count) {
+        if !Self::table_batch_range_valid(page.bytes, first_offset, count) {
             return false;
         }
-        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table page;
+        // SAFETY: `self.dev` and `page.cpu`/`page.phys` belong to a live sysmem page-table block;
         // `table_batch_range_valid` verified `first_offset` is 8-byte aligned and
-        // `[first_offset, first_offset + count * 8)` fits in 4 KiB.
+        // `[first_offset, first_offset + count * 8)` fits in `page.bytes`.
         unsafe {
             nv_rs_uvm_zero64_batch_block_for_dev(
                 self.dev,
