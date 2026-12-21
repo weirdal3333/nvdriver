@@ -2140,6 +2140,15 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let (phys_gpu, size, backing) = (mem.gpu, mem.size, mem.backing);
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
+        if engine.uses_mmu_v1(gpu)
+            && engine.uses_mmu_v1_per_vas_big_page(gpu)
+            && self
+                .classes
+                .resolve_space_big_page(client, va_space_handle)
+                .is_some_and(|bp| bp != 64 * 1024)
+        {
+            return status::NOT_SUPPORTED;
+        }
         self.server.record_client_gpu(client, gpu);
         self.server.record_client_gpu(client, phys_gpu);
         if space_dir_gpu != 0 && space_dir_gpu != gpu {

@@ -8370,6 +8370,17 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |d| d.default_space_id)
     }
 
+    /// Returns the explicit VA space's big-page size (`64 KiB` or `128 KiB`) when known.
+    pub fn resolve_space_big_page(&self, client: u32, va_space_handle: u32) -> Option<u32> {
+        if va_space_handle == 0 {
+            return None;
+        }
+        self.find_space_entry(client, va_space_handle)
+            .map(|entry| match entry.space {
+                Constructed::New(s) | Constructed::DeviceDefault(s) => s.big_page,
+            })
+    }
+
     fn dma_map_account_add(&mut self, idx: usize, rec: &DmaMapRecord) {
         self.dma_maps_live += 1;
         if rec.space_id != 0 {

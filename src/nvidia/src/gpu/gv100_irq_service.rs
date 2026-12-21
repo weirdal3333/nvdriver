@@ -465,7 +465,7 @@ fn clear_pgraph_exceptions_impl(
     let ex_fault = crate::gpu::bar0_poll::is_pri_fault_word(ex);
     if strict_capture && ex_fault {
         out.exception = ex;
-        return if reject_all_ones_summary {
+        return if reject_all_ones_summary || ex != u32::MAX {
             Err(PgraphClearPhaseError::CaptureFailed(NvStatus(0x0000_0065)))
         } else {
             Ok(())
@@ -476,8 +476,11 @@ fn clear_pgraph_exceptions_impl(
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { out.exception };
-    let gp10x = (eff & PGRAPH_EX_GPC) != 0
-        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
+    let boot_id = crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0);
+    // Maxwell (GM10x/GM20x) and GP10x share the pre-Volta SM HWW warp/global ESR offsets
+    // (+0x648/+0x650) and do not implement Volta's +0x358/+0x64c/+0x730/+0x7b0 SM registers.
+    let legacy_sm_esr = (eff & PGRAPH_EX_GPC) != 0
+        && (boot_id.is_gp10x() || matches!(boot_id.boot0_arch, 0x110 | 0x120));
 
     if !ex_fault && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -494,7 +497,7 @@ fn clear_pgraph_exceptions_impl(
                     // snapshot into CaptureFailed.
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_tpc_snapshot_reg(io, base + 0x508, strict_tpc)?;
-                    if tpc_ex != 0 && gp10x {
+                    if tpc_ex != 0 && legacy_sm_esr {
                         let warp =
                             read_tpc_snapshot_reg(io, base + GP10X_SM_HWW_WARP_ESR, strict_tpc)?;
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
@@ -637,9 +640,9 @@ fn clear_pgraph_exceptions_impl(
     }
 
     if (eff & PGRAPH_EX_GPC) != 0 {
-        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). GP10x
-        // has other SM registers at these offsets.
-        if !gp10x {
+        // Broadcast TPC SM ECC status registers (LRF, L1_DATA, L1_TAG, CBU, ICACHE). Maxwell
+        // and GP10x have other SM registers at these offsets.
+        if !legacy_sm_esr {
             for reg in BCAST_SM_ECC_STATUS_REGS {
                 io.write32(reg, PGRAPH_HWW_RESET_BIT30)
                     .map_err(PgraphClearPhaseError::CleanupFailed)?;
@@ -666,7 +669,7 @@ fn clear_pgraph_exceptions_impl(
             (0x0041_9fb4, u32::MAX),
             (0x0041_9e14, u32::MAX),
         ];
-        for &(reg, value) in if gp10x { GP10X_SM } else { GV100_SM } {
+        for &(reg, value) in if legacy_sm_esr { GP10X_SM } else { GV100_SM } {
             io.write32(reg, value)
                 .map_err(PgraphClearPhaseError::CleanupFailed)?;
         }

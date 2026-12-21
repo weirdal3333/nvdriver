@@ -5658,12 +5658,15 @@ impl LiveEngine {
             } else if let Err(st) = self.flush_tlb_checked(pdb) {
                 err_st = st;
             } else {
-                // Retire superseded MapRollback records for leaves this checked retry
-                // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                // Retire superseded MapRollback and UnmapClear records for leaves this checked
+                // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
-                        && restore.state == PteRecoveryState::MapRollback
+                        && matches!(
+                            restore.state,
+                            PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
+                        )
                         && old_ptes
                             .as_slice()
                             .iter()
@@ -5952,12 +5955,15 @@ impl LiveEngine {
             } else if let Err(st) = self.flush_tlb_checked(pdb) {
                 err_st = st;
             } else {
-                // Retire superseded MapRollback records for leaves this checked retry
-                // has now cleanly rewritten and invalidated, preserving other leaves/roots.
+                // Retire superseded MapRollback and UnmapClear records for leaves this checked
+                // map/remap has now cleanly rewritten and invalidated, preserving other leaves/roots.
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
-                        && restore.state == PteRecoveryState::MapRollback
+                        && matches!(
+                            restore.state,
+                            PteRecoveryState::MapRollback | PteRecoveryState::UnmapClear
+                        )
                         && old_ptes
                             .as_slice()
                             .iter()
