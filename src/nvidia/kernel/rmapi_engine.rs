@@ -5063,23 +5063,46 @@ impl LiveEngine {
 
     /// Checks whether a Maxwell v1 page table `[phys, phys + bytes)` is completely zero,
     /// using its cached live-PTE witness to prove non-emptiness in one 64-bit PRAMIN read
-    /// before falling back to a full scan only when the witness itself was cleared.
+    /// before continuing the replacement-witness search after the cleared witness (wrapping
+    /// once over the prefix) so sequential low-to-high unmaps stay O(N) instead of O(N^2).
     fn v1_pt_is_empty_checked(&mut self, phys: u64, bytes: u64) -> Result<bool, NvStatus> {
         let hint = self
             .v1_pt_live_hints
             .iter()
             .find(|&&(p, _)| p == phys)
             .map(|&(_, w)| w);
-        if let Some(witness) = hint
-            && witness >= phys
-            && witness.saturating_add(8) <= phys.saturating_add(bytes)
-        {
+        let valid_witness = hint.filter(|&w| {
+            w >= phys
+                && w.saturating_add(8) <= phys.saturating_add(bytes)
+                && ((w - phys) & 7) == 0
+        });
+        let first_nz = if let Some(witness) = valid_witness {
             let val = self.uvm_read_pde_checked(witness)?;
             if val != 0 {
                 return Ok(false);
             }
-        }
-        match self.pramin_table_first_nonzero_checked(phys, bytes)? {
+            let after = witness.saturating_add(8);
+            let tail_len = phys.saturating_add(bytes).saturating_sub(after);
+            let tail_nz = if tail_len != 0 {
+                self.pramin_table_first_nonzero_checked(after, tail_len)?
+            } else {
+                None
+            };
+            match tail_nz {
+                Some(nz_pte) => Some(nz_pte),
+                None => {
+                    let prefix_len = witness.saturating_sub(phys);
+                    if prefix_len != 0 {
+                        self.pramin_table_first_nonzero_checked(phys, prefix_len)?
+                    } else {
+                        None
+                    }
+                }
+            }
+        } else {
+            self.pramin_table_first_nonzero_checked(phys, bytes)?
+        };
+        match first_nz {
             Some(nz_pte) => {
                 self.set_v1_pt_live_hint(phys, nz_pte);
                 Ok(false)
@@ -9576,7 +9599,9 @@ impl LiveEngine {
             }
         }
         if self.arch_mode.is_pascal() {
-            self.queue_pascal_mmu_faults();
+            if self.queue_pascal_mmu_faults() != 0 {
+                ok = false;
+            }
         } else {
             match self.pci_read32_checked(0x259c) {
                 Ok(fid) if !is_pri_fault_word(fid) => {
@@ -9735,9 +9760,7 @@ impl LiveEngine {
         if is_pri_fault_word(intr) {
             return PfifoDrainResult::Failed;
         }
-        if capture_mmu_faults {
-            self.queue_pascal_mmu_faults();
-        }
+        let mmu_faults_pending = capture_mmu_faults && self.queue_pascal_mmu_faults() != 0;
         let mut ack_intr = if pbdma_ok {
             intr
         } else {
@@ -9792,6 +9815,9 @@ impl LiveEngine {
                     pbdma_ok = false;
                 }
             }
+        }
+        if mmu_faults_pending {
+            pbdma_ok = false;
         }
         if self.flush_bus_checked().is_err() {
             pbdma_ok = false;
