@@ -26,7 +26,12 @@ struct nv_rs_kms_head_state {
     struct { u32 htotal, vtotal, pixel_clock_khz, flags; } mode;
     struct nv_rs_kms_device *dev;
     struct hrtimer virtual_timer;
+    struct hrtimer vblank_timer;
     u64 virtual_deadline_ns, virtual_period_ns;
+    u64 vblank_enable_gen;
+    u64 hw_vblank_seq, last_hw_vblank_seq;
+    u64 last_hw_vblank_ts, last_synth_vblank_start_ts, last_synth_vblank_end_ts;
+    bool vblank_work_pending;
     int vblank_enabled, vblank_waiters_count, hw_vblank_seen;
     int vblank_work, vblank_work_lock;
 };
@@ -43,10 +48,20 @@ static bool running;
 #define hrtimer_setup(t, fn, clock, mode) ((t)->function = (fn))
 #define hrtimer_cancel(t) ((t)->expires = 0)
 #define hrtimer_try_to_cancel(t) do { if (!running) hrtimer_cancel(t); } while (0)
-#define cancel_delayed_work(w) (work = -1)
+#define cancel_delayed_work(w) (work = -1, 1)
 #define atomic_set(p, n) (*(p) = (n))
 static int atomic_xchg(int *p, int v) { int old = *p; *p = v; return old; }
 static int work;
+#define atomic64_read(v) (*(v))
+static u64 kms_vblank_ticks(const struct nv_rs_kms_head_state *hs, u32 frequency);
+static u64 kms_vblank_period_ns(const struct nv_rs_kms_head_state *hs) {
+    u64 ns = kms_vblank_ticks(hs, 1000000000U);
+    return ns ? ns : 16666667ULL;
+}
+static void kms_vblank_arm_timer_locked(struct nv_rs_kms_head_state *hs, u64 period_ns, bool reset) {
+    (void)hs; (void)reset;
+    work = (int)(period_ns / 1000000ULL);
+}
 #define U16_MAX UINT16_MAX
 #define NSEC_PER_SEC 1000000000U
 #define NSEC_PER_MSEC 1000000U
