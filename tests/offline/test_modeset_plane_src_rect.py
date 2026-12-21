@@ -99,6 +99,12 @@ struct drm_device { struct nv_rs_drm_device nv; };
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? &d->nv : NULL;
 }
+#define READ_ONCE(x) (x)
+static inline struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
+    *idx = 0;
+    return nv_dev ? nv_dev->kms_dev : NULL;
+}
+static inline void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms;

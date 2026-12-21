@@ -1344,6 +1344,25 @@ impl RegisterIo for IrqTopIo {
     }
 }
 
+fn mask_maxwell_and_disarm(irq: &LiveIrqContext, irq_io: &mut IrqTopIo) -> bool {
+    // Serialize under `pmc_lock` against `service_maxwell_thread`'s rearm write:
+    // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
+    // - A failed mask leaves `armed` intact so the C owner's still-armed handler
+    //   can continue servicing live interrupt sources without false intentional-close.
+    irq.lock_pmc();
+    let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
+    let tree_ok = irq_io.write32(0x640, 0).is_ok();
+    let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
+        !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
+    });
+    let masked = en_ok && tree_ok && rb_ok;
+    if masked {
+        irq.armed.store(false, Ordering::SeqCst);
+    }
+    irq.unlock_pmc();
+    masked
+}
+
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         if ctx.is_null() {
@@ -1358,22 +1377,7 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         let mut irq_io = IrqTopIo(pci);
         let is_maxwell = irq.is_maxwell.load(Ordering::Acquire);
         if is_maxwell {
-            // Serialize under `pmc_lock` against `service_maxwell_thread`'s rearm write:
-            // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
-            // - A failed mask leaves `armed` intact so the C owner's still-armed handler
-            //   can continue servicing live interrupt sources without false intentional-close.
-            irq.lock_pmc();
-            let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
-            let tree_ok = irq_io.write32(0x640, 0).is_ok();
-            let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
-                !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
-            });
-            let masked = en_ok && tree_ok && rb_ok;
-            if masked {
-                irq.armed.store(false, Ordering::SeqCst);
-            }
-            irq.unlock_pmc();
-            if !masked {
+            if !mask_maxwell_and_disarm(irq, &mut irq_io) {
                 return -5;
             }
             return 0;
@@ -1437,28 +1441,22 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             irq.rearm_failed.store(false, Ordering::SeqCst);
             irq.armed.store(true, Ordering::SeqCst);
             if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
-                irq.armed.store(false, Ordering::SeqCst);
                 irq.rearm_failed.store(true, Ordering::SeqCst);
-                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
-                let _ = irq_io.write32(0x640, 0);
+                let _ = mask_maxwell_and_disarm(irq, &mut irq_io);
                 return -5;
             }
             fence(Ordering::SeqCst);
             if !irq.armed.load(Ordering::SeqCst) || irq.rearm_failed.load(Ordering::SeqCst) {
-                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
-                let _ = irq_io.write32(0x640, 0);
-                irq.armed.store(false, Ordering::SeqCst);
                 irq.rearm_failed.store(true, Ordering::SeqCst);
+                let _ = mask_maxwell_and_disarm(irq, &mut irq_io);
                 return -5;
             }
             irq.rearm_retry_budget.store(4, Ordering::SeqCst);
             // Recheck after replenishing so an IRQ failure racing between the first check
             // and budget store (when budget was 0) still returns an error for bounded retry.
             if !irq.armed.load(Ordering::SeqCst) || irq.rearm_failed.load(Ordering::SeqCst) {
-                let _ = irq_io.write32(PMC_INTR_EN_0, 0);
-                let _ = irq_io.write32(0x640, 0);
-                irq.armed.store(false, Ordering::SeqCst);
                 irq.rearm_failed.store(true, Ordering::SeqCst);
+                let _ = mask_maxwell_and_disarm(irq, &mut irq_io);
                 return -5;
             }
             return 0;

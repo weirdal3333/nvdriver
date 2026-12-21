@@ -70,7 +70,6 @@ class TestDrmSemsurfRefcount(unittest.TestCase):
 
 typedef uint64_t u64;
 typedef int atomic_t;
-static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
 static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef int spinlock_t;
 typedef struct { int refs; } refcount_t;
@@ -80,9 +79,6 @@ struct nv_rs_drm_file_priv {
     u64 unique_id;
     atomic_t pending_semsurf_waits;
 };
-static inline void nv_rs_drm_file_priv_get(struct nv_rs_drm_file_priv *fp) {
-    if (fp) fp->refs.refs++;
-}
 static inline void nv_rs_drm_file_priv_put(struct nv_rs_drm_file_priv *fp) {
     if (fp && --fp->refs.refs == 0) free(fp);
 }
@@ -619,7 +615,6 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t  s32;
 typedef int atomic_t;
-static inline int atomic_inc_return(atomic_t *p) { return ++(*p); }
 static inline void atomic_dec(atomic_t *p) { --(*p); }
 typedef long long atomic64_t;
 typedef int spinlock_t;
