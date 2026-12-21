@@ -8862,6 +8862,31 @@ impl LiveEngine {
                                     }
                                 }
                             }
+                            Err((status::NO_MEMORY, false))
+                                if restore.state == PteRecoveryState::UnmapClear
+                                    && !self
+                                        .external_pd_roots
+                                        .as_slice()
+                                        .iter()
+                                        .any(|r| r.root.phys == restore.pdb)
+                                    && !self
+                                        .unresolved_pd_migrations
+                                        .as_slice()
+                                        .iter()
+                                        .any(|m| {
+                                            m.old.phys == restore.pdb || m.new.phys == restore.pdb
+                                        }) =>
+                            {
+                                // `invalidate_for_quiesced_teardown` runs only during whole-engine
+                                // `deactivate()` after all channels are unbound and runlists/GR are
+                                // idle. When the arena cannot supply a 128 KiB block to demote a
+                                // live 64 KiB big PTE on an engine-owned root (which `deactivate()`
+                                // discards with zero surviving sibling translations), fall back to
+                                // allocation-free big-PTE clearing so teardown cannot deadlock.
+                                if self.pramin_write64_checked(big_addr, 0).is_err() {
+                                    continue;
+                                }
+                            }
                             Err(_) => continue,
                         }
                     }
