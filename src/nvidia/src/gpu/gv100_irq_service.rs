@@ -495,11 +495,8 @@ fn clear_pgraph_exceptions_impl(
                     let strict_tpc = strict_capture && out.fatal_xid_code().is_none();
                     let tpc_ex = read_tpc_snapshot_reg(io, base + 0x508, strict_tpc)?;
                     if tpc_ex != 0 && gp10x {
-                        let warp = read_tpc_snapshot_reg(
-                            io,
-                            base + GP10X_SM_HWW_WARP_ESR,
-                            strict_tpc,
-                        )?;
+                        let warp =
+                            read_tpc_snapshot_reg(io, base + GP10X_SM_HWW_WARP_ESR, strict_tpc)?;
                         let global = read_optional_snapshot_reg(io, base + GP10X_SM_HWW_GLOBAL_ESR);
                         // After an MMU fault the SM can answer with a PRI error (`0xbadf1300`).
                         let warp = if is_pri_error(warp) { 0 } else { warp };

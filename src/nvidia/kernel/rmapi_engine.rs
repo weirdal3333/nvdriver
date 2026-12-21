@@ -899,13 +899,11 @@ impl LiveIrqContext {
                 r & mask
             }
         });
-        self.armed.store(false, Ordering::SeqCst);
         if !closed_intentionally {
             self.rearm_failed.store(true, Ordering::SeqCst);
         }
         fence(Ordering::SeqCst);
-        let _ = io.write32(PMC_INTR_EN_0, 0);
-        let _ = io.write32(0x640, 0);
+        let _ = mask_maxwell_and_disarm(self, &mut io);
         if !closed_intentionally && self.consume_rearm_retry_budget() {
             #[cfg(not(nv_rs_edu_guest))]
             {
@@ -1344,7 +1342,7 @@ impl RegisterIo for IrqTopIo {
     }
 }
 
-fn mask_maxwell_and_disarm(irq: &LiveIrqContext, irq_io: &mut IrqTopIo) -> bool {
+fn mask_maxwell_and_disarm(irq: &LiveIrqContext, irq_io: &mut impl RegisterIo) -> bool {
     // Serialize under `pmc_lock` against `service_maxwell_thread`'s rearm write:
     // - A confirmed mask sets `armed = false` before releasing `pmc_lock`.
     // - A failed mask leaves `armed` intact so the C owner's still-armed handler
