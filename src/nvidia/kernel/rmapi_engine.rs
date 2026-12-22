@@ -13505,11 +13505,15 @@ impl LiveEngine {
     fn rc_trigger_engine_mmu_fault(&self, eng_reg: u64, is_recovering: &dyn Fn(u64) -> bool) {
         const TRIGGER: u32 = 0x100;
         let triggered_unit = 1u32 << (TRIGGER & 0x1f);
-        let pascal = self.arch_mode.is_pascal();
-        let uncaptured = if pascal { self.queue_pascal_mmu_faults() } else { 0 };
+        let capture_mmu = self.arch_mode.is_pascal() || self.arch_mode.is_maxwell();
+        let uncaptured = if capture_mmu {
+            self.queue_pascal_mmu_faults()
+        } else {
+            0
+        };
         self.wr32(eng_reg, TRIGGER);
         for _ in 0..10_000 {
-            if pascal {
+            if capture_mmu {
                 if let Some(fault_id) = self.read_pri_register(0x259c)
                     && fault_id & triggered_unit != 0
                 {
