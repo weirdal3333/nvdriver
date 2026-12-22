@@ -237,6 +237,10 @@ impl FatalFaultBatch {
         for i in 0..count {
             let slot = unsafe { self.faults[i].assume_init_mut() };
             if slot.inst_ptr == inst_ptr && slot.xid_code == xid_code {
+                if xid_code == nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT {
+                    // Keep the first faulting VA/info payload intact rather than ORing addresses.
+                    return;
+                }
                 slot.ex_mask |= summary.exception;
                 if xid_code == XID_PBDMA_ERROR {
                     slot.detail |= summary.gpc_detail;
@@ -716,6 +720,64 @@ impl LiveIrqContext {
                         // Exclude PFIFO PBDMA_INTR (bit 29) if any PBDMA slot read/clear
                         // or W1C acknowledgement failed so PFIFO stays pending for retry.
                         let mut ack_fifo = if pbdma_ok { fifo } else { fifo & !0x2000_0000 };
+                        // Maxwell PFIFO_INTR_MMU_FAULT (bit 28) is level-driven by `0x259c`:
+                        // capture each faulting unit into `batch` (Xid 31) before W1C-clearing
+                        // `0x259c`, and never W1C bit 28 on `0x2100`.
+                        let mut mmu_fault_stalled = false;
+                        if (fifo & (1 << 28)) != 0 {
+                            ack_fifo &= !(1 << 28);
+                            let units = rd(&mut io, 0x259c);
+                            if is_pri_fault_word(units) {
+                                mmu_fault_stalled = true;
+                            } else if units != 0 {
+                                let mut queued = 0u32;
+                                for unit in 0..32u32 {
+                                    if (units & (1 << unit)) == 0 {
+                                        continue;
+                                    }
+                                    let base = 0x2800 + unit * 0x10;
+                                    let (Ok(inst), Ok(va_lo), Ok(va_hi), Ok(info)) = (
+                                        io.read32(base),
+                                        io.read32(base + 4),
+                                        io.read32(base + 8),
+                                        io.read32(base + 0xc),
+                                    ) else {
+                                        continue;
+                                    };
+                                    if is_pri_fault_word(inst) {
+                                        continue;
+                                    }
+                                    let inst_ptr = u64::from(inst & 0x0fff_ffff) << 12;
+                                    if inst_ptr != 0 {
+                                        if !batch.can_accept() {
+                                            batch_full = true;
+                                            break;
+                                        }
+                                        let summary = PgraphExceptionSummary {
+                                            current_ctx: 0x8000_0000 | (inst & 0x0fff_ffff),
+                                            exception: va_hi,
+                                            gpc_detail: va_lo,
+                                            gpc_detail_valid: true,
+                                            gpc_detail_fatal: true,
+                                            warp_esr: info,
+                                            ..PgraphExceptionSummary::default()
+                                        };
+                                        batch.record(
+                                            summary,
+                                            nv_rs_core::gpu::rc_recovery::xid::FIFO_MMU_FAULT,
+                                        );
+                                    }
+                                    queued |= 1 << unit;
+                                }
+                                if queued != 0 {
+                                    if io.write32(0x259c, queued).is_err() {
+                                        mmu_fault_stalled = true;
+                                    }
+                                } else {
+                                    mmu_fault_stalled = true;
+                                }
+                            }
+                        }
                         // Check PFIFO_INTR_SCHED_ERROR (bit 8) before clearing so a hung
                         // Maxwell context switch raises Xid 31 / RC recovery just like GV100.
                         if (fifo & 0x0000_0100) != 0 {
@@ -746,6 +808,9 @@ impl LiveIrqContext {
                         }
                         if ack_fifo != 0 {
                             wr(&mut io, 0x2100, ack_fifo);
+                        }
+                        if mmu_fault_stalled {
+                            break;
                         }
                     }
                 }
@@ -9662,8 +9727,10 @@ impl LiveEngine {
 
     #[inline(never)]
     fn clear_pfifo_pbdma_intrs(&self) -> bool {
-        self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal(), true)
-            == PfifoDrainResult::Clean
+        self.clear_pfifo_pbdma_intrs_inner(
+            self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
+            true,
+        ) == PfifoDrainResult::Clean
     }
 
     /// [`Self::clear_pfifo_pbdma_intrs`] that drops pending MMU faults and Maxwell
@@ -9691,7 +9758,7 @@ impl LiveEngine {
                 ok = false;
             }
         }
-        if self.arch_mode.is_pascal() {
+        if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
             if self.queue_pascal_mmu_faults() != 0 {
                 ok = false;
             }
@@ -9742,7 +9809,10 @@ impl LiveEngine {
             }
         }
         let inner = if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal(), true)
+            self.clear_pfifo_pbdma_intrs_inner(
+                self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
+                true,
+            )
         } else if self.drain_pfifo_hub_faults_checked() {
             PfifoDrainResult::Clean
         } else {
@@ -10478,21 +10548,31 @@ impl LiveEngine {
         {
             return Err(-5);
         }
-        // Program Maxwell MMU debug dummy read/write pages (`0x100cc8`/`0x100ccc`, `_nv045270rm`)
-        // to our zeroed VRAM `dummy_page` (VID_MEM aperture=0) and mirror to `GPCS_MMU_DEBUG_*`
-        // (`0x4188b0/b4/b8`), clearing any stale sysmem dummy address left by a previous driver.
-        if self.dummy_page != 0 {
+        // Program Maxwell MMU debug dummy read/write buffers (`0x100cc4`/`0x100cc8`/`0x100ccc`,
+        // `_nv045270rm` / `_nv045794rm`) to two separate zeroed 128 KiB-aligned VRAM buffers
+        // (bits 18:17 = 2 -> 128 KiB, VID_MEM aperture = 0) and mirror to `GPCS_MMU_DEBUG_*`
+        // (`0x4188b0/b4/b8`), clearing any stale sysmem dummy address without straddling the
+        // top-of-VRAM guard.
+        {
+            let wr_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or(-5)?;
+            let rd_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or(-5)?;
+            self.pramin_zero_checked(wr_buf, 0x2_0000).map_err(|_| -5)?;
+            self.pramin_zero_checked(rd_buf, 0x2_0000).map_err(|_| -5)?;
             let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
-            let dbg_val = ((self.dummy_page >> 12) as u32) << 4;
-            self.pci_write32_checked(0x10_0cc8, dbg_val)
+            let new_ctrl = (old_ctrl & !0x0006_0000) | 0x0004_0000;
+            let wr_val = ((wr_buf >> 12) as u32) << 4;
+            let rd_val = ((rd_buf >> 12) as u32) << 4;
+            self.pci_write32_checked(0x10_0cc4, new_ctrl)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x10_0ccc, dbg_val)
+            self.pci_write32_checked(0x10_0cc8, wr_val)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, (old_ctrl & 0xfff9_ffff) | 0x0002_0000)
+            self.pci_write32_checked(0x10_0ccc, rd_val)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b4, dbg_val)
+            self.pci_write32_checked(0x41_88b0, new_ctrl)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b8, dbg_val)
+            self.pci_write32_checked(0x41_88b4, wr_val)
+                .map_err(|_| -5)?;
+            self.pci_write32_checked(0x41_88b8, rd_val)
                 .map_err(|_| -5)?;
             self.flush_bus_checked().map_err(|_| -5)?;
         }
@@ -13746,8 +13826,8 @@ impl LiveEngine {
             let _ = (inst_ptr, va_lo, va_hi, info);
             queued |= 1 << unit;
         }
-        if queued != 0 {
-            let _ = self.write_pascal_register(0x259c, queued);
+        if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
+            return units;
         }
         units & !queued
     }
@@ -15228,8 +15308,14 @@ impl Engine for LiveEngine {
         }
         self.pending_promote_rollbacks
             .retain_unordered(|r| r.inst_addr != instance.address);
-        if self.pending_promote_rollbacks.is_empty() && self.pending_gr0_sched_restore.is_some() {
-            let _ = self.resolve_pending_gr0_sched_restore();
+        if self.pending_promote_rollbacks.is_empty()
+            && self.pending_gr0_sched_restore.is_some()
+            && self.resolve_pending_gr0_sched_restore().is_err()
+        {
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
         }
         if instance.aperture == Aperture::Video {
             // Invalidate any queued or in-flight deferred PGRAPH fault referencing this
