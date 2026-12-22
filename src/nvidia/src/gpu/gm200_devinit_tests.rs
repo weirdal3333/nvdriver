@@ -795,10 +795,22 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
         "PMU ownership slot must be reserved before starting PRE_OS"
     );
     let adapter = include_str!("../../kernel/adapter_start.rs");
+    let prep_fn = &adapter[adapter
+        .find("fn prepare_legacy_acr_hs_image(")
+        .expect("ACR image preparation")
+        ..adapter
+            .find("fn run_legacy_acr_hs_falcon(")
+            .expect("ACR helper")];
+    assert!(
+        prep_fn.contains("hdr_len < 36"),
+        "ACR image preparation must validate the header before Falcon startup"
+    );
     let acr_fn = &adapter[adapter
         .find("fn run_legacy_acr_hs_falcon(")
         .expect("ACR helper")..];
-    let hdr_chk = acr_fn.find("if hdr_len < 36").expect("ACR header check");
+    let prep_call = acr_fn
+        .find("let prep = prepare_legacy_acr_hs_image(")
+        .expect("ACR image validation call");
     let reset_at = acr_fn
         .find("maxwell_devinit::reset_pmu_before_acr(")
         .expect("PMU reset inside ACR helper");
@@ -806,8 +818,8 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
         .find("guard.read(falcon_base + 0x10c)")
         .expect("ACR DMA wait");
     assert!(
-        hdr_chk < reset_at && reset_at < dma_wait,
-        "PMU reset must run after ACR header validation and before Falcon DMA wait"
+        prep_call < reset_at && reset_at < dma_wait,
+        "PMU reset must run after ACR image/header validation and before Falcon DMA wait"
     );
 }
 

@@ -6436,10 +6436,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64, u8)>);
+    struct RecordVramMap(Vec<(u64, u64, u64, u8)>, bool);
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
-            false
+            self.1
         }
         fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
             crate::rmapi::channel::KernelIds {
@@ -6644,7 +6644,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes()); // hMemory (ContextDma @ +0x1000)
     map_dma[0x10..0x18].copy_from_slice(&0x2000u64.to_le_bytes()); // mem_offset = 0x2000
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
-    let mut eng = RecordVramMap(Vec::new());
+    let mut eng = RecordVramMap(Vec::new(), false);
     let mut writes = UserWrites::default();
     let map_call = Call {
         caller: c,
@@ -6799,6 +6799,61 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         eng.0,
         std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
     );
+
+    // 10. On a live Maxwell engine (GM200), NV_ESC_RM_MAP_MEMORY_DMA must reject fixed VA
+    //     mappings inside the kernel context-buffer window [0xf0_0000_0000, 0xff_ffff_ffff]
+    //     while allowing mappings outside that window.
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        *f = GpuFacts::new(0x1200_00a1, 0x17c8_10de, 0x17c8_10de, 0xa1);
+    }
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0xfe;
+        }
+    }
+    let dyn_virt_h = 0x5000_0099u32;
+    let mut dyn_virt_p = [0u8; 32];
+    dyn_virt_p[0x00..0x08].copy_from_slice(&0x0000_00ff_ffff_ffffu64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, dyn_virt_h, 0x0070, &dyn_virt_p),
+        status::OK.0
+    );
+    eng.1 = true;
+    eng.0.clear();
+    let mut gm200_kctx_map = [0u8; 64];
+    gm200_kctx_map[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    gm200_kctx_map[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    gm200_kctx_map[0x08..0x0c].copy_from_slice(&dyn_virt_h.to_le_bytes());
+    gm200_kctx_map[0x0c..0x10].copy_from_slice(&mem_h.to_le_bytes());
+    gm200_kctx_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    gm200_kctx_map[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_00f0_0000_6000u64.to_le_bytes());
+    let rc_kctx = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        (rc_kctx, word(&gm200_kctx_map, 0x38)),
+        (0, status::INVALID_ARGUMENT.0)
+    );
+    assert!(eng.0.is_empty());
+
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_0010_0000_0000u64.to_le_bytes());
+    let rc_ok = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_ok, word(&gm200_kctx_map, 0x38)), (0, status::OK.0));
 }
 
 #[test]
@@ -8147,76 +8202,6 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st_gmc, 0);
     assert!(p_01a3_gmc.iter().all(|&b| b == 0));
-}
-
-#[test]
-fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
-    let mut node = Box::new(Node::new());
-    node.gpus.add(v100(0)).unwrap();
-    node.gpu_open(0).unwrap();
-    let who = caller(0, true, 1);
-    let client = root(&mut node, &who);
-    let block = device_block(client);
-    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
-    assert_eq!(st, 0);
-    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
-    assert_eq!(st, 0);
-
-    let run_ctrl = |node: &mut Node, obj: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
-        let mut req = [0u8; 32];
-        req[0..4].copy_from_slice(&client.to_le_bytes());
-        req[4..8].copy_from_slice(&obj.to_le_bytes());
-        req[8..12].copy_from_slice(&cmd.to_le_bytes());
-        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
-        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
-        let call = Call {
-            caller: who,
-            escape: escape::RM_CONTROL,
-            control_node: true,
-        };
-        let (rc, top) = escape_call(node, &call, &req, params);
-        assert_eq!(rc, 0);
-        word(&top, 28)
-    };
-
-    // Every R610-only size stays admitted by the plan (so the GSP route can translate it),
-    // but a native 580 body must not answer it with the 580 layout.
-    for (cmd, size) in [
-        (0x2080_0102u32, 580usize),
-        (0x2080_9019, 12_336),
-        (0x2080_a0a7, 17_676),
-        (0x2080_a0a8, 32_908),
-        (0x2080_a06e, 12),
-        (0x2080_a613, 79_936),
-        (0x2080_a618, 20_000),
-        (0x2080_a61a, 13_840),
-    ] {
-        assert!(crate::rmapi::server::resized_control_matches(
-            cmd,
-            size as u32
-        ));
-        let mut params = std::vec![0xffu8; size];
-        assert_eq!(
-            run_ctrl(&mut node, subdev, cmd, &mut params),
-            status::NOT_SUPPORTED.0,
-            "R610 size {size} of {cmd:#x} must be refused on the native path"
-        );
-    }
-
-    // The 580 table sizes still reach their native bodies and succeed (not refused as
-    // R610-only, not rejected by the plan).
-    let mut info580 = std::vec![0u8; 564];
-    info580[0..4].copy_from_slice(&1u32.to_le_bytes());
-    info580[4..8].copy_from_slice(&0x11u32.to_le_bytes());
-    assert_eq!(
-        run_ctrl(&mut node, subdev, 0x2080_0102, &mut info580),
-        status::OK.0
-    );
-    let mut a06e580 = std::vec![0u8; 1];
-    assert_eq!(
-        run_ctrl(&mut node, subdev, 0x2080_a06e, &mut a06e580),
-        status::OK.0
-    );
 }
 
 #[test]

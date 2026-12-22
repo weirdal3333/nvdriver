@@ -56,9 +56,12 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         self.assertIn("u32 alloc_flags = 0U;", alloc_fn)
 
         # Verify #1272 ordering in the !ctx_ok rollback path: bar1_unmap before RM_FREE.
+        rollback_start = alloc_fn.index(
+            "if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)"
+        )
         rollback_block = alloc_fn[
-            alloc_fn.index("if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)") : alloc_fn.index(
-                "mutex_lock(&nv_rs_kms_lock);"
+            rollback_start : alloc_fn.index(
+                "mutex_lock(&nv_rs_kms_lock);", rollback_start
             )
         ]
         self.assertLess(
@@ -68,13 +71,20 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_is_evo("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
-                extract_function(source, "static void kms_init_mem_entry_sync("),
+                extract_function(source, "static bool kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static bool kms_dev_has_pending_detach("),
+                extract_function(source, "static bool kms_free_memory_entry_try("),
+                "static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev);",
                 extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static void kms_retry_pending_free_mem_budget("),
+                extract_function(source, "static void kms_retry_pending_free_mem("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
+                extract_function(source, "static void kms_evo_reconcile_suspended_entry_locked("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 extract_function(source, "static void kms_free_memory("),
             ]
@@ -112,6 +122,7 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+#define smp_store_release(p, v) do { *(p) = (v); } while (0)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -130,6 +141,7 @@ typedef struct { int dummy; } spinlock_t;
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
 
 struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD(name) struct list_head name = { &(name), &(name) }
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
 static inline bool list_empty(const struct list_head *h) { return h->next == h; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
@@ -138,7 +150,40 @@ static inline void list_add_tail(struct list_head *n, struct list_head *h) {
 static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
-static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
+}
+static inline void list_splice_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->next;
+        first->prev = head; head->next = first;
+        last->next = at; at->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+static inline void list_splice_tail(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next;
+        struct list_head *last = list->prev;
+        struct list_head *at = head->prev;
+        first->prev = at; at->next = first;
+        last->next = head; head->prev = last;
+    }
+}
+static inline void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    list_splice_tail(list, head);
+    INIT_LIST_HEAD(list);
+}
+#define list_first_entry(ptr, type, member) container_of((ptr)->next, type, member)
+#define list_next_entry(pos, member) container_of((pos)->member.next, typeof(*(pos)), member)
+#define list_entry_is_head(pos, head, member) (&(pos)->member == (head))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for ((pos) = list_first_entry(head, typeof(*(pos)), member), \
+         (n) = list_next_entry(pos, member); \
+         !list_entry_is_head(pos, head, member); \
+         (pos) = (n), (n) = list_next_entry(n, member))
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -165,6 +210,10 @@ static inline void ida_free(struct ida *ida, unsigned int id) {
 struct page { int dummy; };
 struct sg_table { int dummy; };
 struct device { int dummy; };
+struct nv_rs_retained_dma { int dummy; };
+static struct nv_rs_retained_dma mock_park_desc = { 0 };
+static struct nv_rs_retained_dma *nv_rs_modeset_mem_park_alloc(void) { return &mock_park_desc; }
+static void nv_rs_modeset_mem_park_free(struct nv_rs_retained_dma *r) { (void)r; }
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -184,27 +233,40 @@ struct nv_rs_kms_mem_entry {
     struct nv_rs_kms_memory mem;
     u64 export_token;
     u32 fb_slot;
+    u32 pte_kind;
     u8 scanout_vram_valid;
     u32 unconfirmed_ctxdma_handle;
     struct sg_table *sysmem_dma_sgt;
     struct device *sysmem_dma_dev;
-    bool exported;    bool disowned;
+    struct nv_rs_retained_dma *park_desc;
+    bool exported;
+    bool disowned;
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool evo_rebind_on_resume;
+    u64 evo_rebind_attempt_gen;
+    u64 evo_bind_gen;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 disp_class; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_head_state { bool hw_detach_pending; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool evo_needs_rebuild; bool has_physical_connectors;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
+    struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
+    struct list_head pending_free_mem_list;
+    u64 detach_clear_gen;
     u64 bar1_revoke_epoch;
+    u64 evo_suspend_gen;
     struct ida fb_slot_ida;
+    struct mutex scanout_bind_lock;
 };
 
 enum mock_ev {
@@ -248,6 +310,9 @@ static int live_vram_tokens = 0;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
 static int gsp_reg_calls = 0;
+static int vid_heap_alloc_calls = 0;
+static u32 last_vid_heap_attr = 0U;
+static u32 mock_vid_heap_out_format = 0xfeU;
 static bool mock_fail_ctx_alloc = false;
 static bool mock_fail_ctx_bind = false;
 static bool mock_bar1_map_zero_phys = false;
@@ -306,6 +371,32 @@ static u32 kms_rm_alloc_sized(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
     granted_size = (req_size + page - 1ULL) & ~(page - 1ULL);
     memcpy(mp + 0x40, &granted_size, 8);
     memcpy(mp + 0x50, &mock_vram_off, 8);
+    live_rm_mem++;
+    return 0U;
+}
+
+/* Faithful model of NV_ESC_RM_VID_HEAP_CONTROL (NVOS32_FUNCTION_ALLOC_SIZE) for pre-Turing
+ * block-linear VRAM allocations where 0x0040's derive_attrs() strips BLOCK_LINEAR (0x20000). */
+static u32 kms_rm_vid_heap_alloc_vram(u32 h_root, u32 h_parent, u32 h_mem,
+                                      u32 owner_tag, u32 attr, u64 size,
+                                      u64 alignment, u64 *out_size,
+                                      u64 *out_offset, u32 *out_format) {
+    u64 page = 65536ULL;
+    u64 granted_size = (size + page - 1ULL) & ~(page - 1ULL);
+    (void)h_root; (void)h_parent; (void)h_mem; (void)alignment;
+    vid_heap_alloc_calls++;
+    last_alloc_owner = owner_tag;
+    last_vid_heap_attr = attr;
+    if (owner_tag == 0U || owner_tag == 0xffffffffU)
+        return 0x39U;
+    if (size == 0ULL)
+        return 0x1fU;
+    if (out_size)
+        *out_size = granted_size;
+    if (out_offset)
+        *out_offset = mock_vram_off;
+    if (out_format)
+        *out_format = (attr & 0x00020000U) ? mock_vid_heap_out_format : 0U;
     live_rm_mem++;
     return 0U;
 }
@@ -432,6 +523,7 @@ int run_tests(void) {
     memset(&dev, 0, sizeof(dev));
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
+    INIT_LIST_HEAD(&dev.pending_free_mem_list);
     ida_init(&dev.fb_slot_ida);
     dev.gpu_id = 0x2900U;
     dev.h_client = 0xc1d00001U;
@@ -519,11 +611,19 @@ int run_tests(void) {
     if (find_ev(EV_RM_FREE_MEM) >= 0) return 24;
     if (live_bar1_cookies != 0 || live_rm_ctx != 1 || live_rm_mem != 1 || live_ida_slots != 1)
         return 25;
-    /* Reset mock counters after intentional retained-handle check. */
-    live_rm_ctx = 0;
-    live_rm_mem = 0;
-    ida_init(&dev.fb_slot_ida);
-    live_ida_slots = 0;
+    /* Verify deferred pending-free recovery reclaims the retained ContextDMA before h_mem,
+     * releases the IDA slot, and empties pending_free_mem_list without manual counter resets. */
+    if (list_empty(&dev.pending_free_mem_list))
+        return 38;
+    reset_evs();
+    kms_retry_pending_free_mem(&dev);
+    if (find_ev(EV_RM_FREE_CTX) < 0 || find_ev(EV_RM_FREE_MEM) < 0)
+        return 39;
+    if (!(find_ev(EV_RM_FREE_CTX) < find_ev(EV_RM_FREE_MEM)))
+        return 40;
+    if (!list_empty(&dev.pending_free_mem_list) ||
+        live_rm_ctx != 0 || live_rm_mem != 0 || live_ida_slots != 0)
+        return 41;
 
     /* 5. Concurrent bar1_revoke_epoch race during nv_rs_modeset_bar1_map:
      *    must unmap bar1_cookie BEFORE kms_free_memory_entry frees h_ctx/h_mem. */
@@ -568,6 +668,47 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. Pre-Turing GM200 (generic_page_kind=0xfe, disp_class=0x9570) + block_linear=1:
+     *    must use NV_RM_OP_VID_HEAP_CONTROL with BLOCK_LINEAR (0x20000) so Backing::Video
+     *    gets pte_kind=0xfe (GENERIC_16BX2) instead of 0x0000 from 0x0040 derive_attrs(). */
+    reset_evs();
+    dev.caps.disp_class = 0x9570U;
+    dev.caps.window_channel_class = 0x927cU;
+    dev.caps.generic_page_kind = 0xfeU;
+    vid_heap_alloc_calls = 0;
+    last_vid_heap_attr = 0U;
+    mock_vid_heap_out_format = 0xfeU;
+    mock_vram_off = 0x01000000ULL;
+    mock_static_bar1_limit = 0x10000000ULL;
+    mem = kms_alloc_memory(&dev, size_1080p, 1, 0, 0);
+    if (!mem) return 42;
+    if (vid_heap_alloc_calls != 1 || (last_vid_heap_attr & 0x00020000U) == 0U)
+        return 43;
+    if (!mem->block_linear || !mem->is_vidmem || mem->rm_mem_handle == 0U)
+        return 44;
+    kms_free_memory(&dev, mem);
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 || live_ida_slots != 0)
+        return 45;
+
+    /* 9. Pre-Turing block_linear=1 fail-closed on PTE kind mismatch:
+     *    if VID_HEAP_CONTROL returns format=0 instead of 0xfe, h_mem is freed and slot released
+     *    before falling back to nv_rs_modeset_vram_alloc(..., flags=3). */
+    reset_evs();
+    vid_heap_alloc_calls = 0;
+    vram_alloc_calls = 0;
+    mock_vid_heap_out_format = 0U;
+    mem = kms_alloc_memory(&dev, size_1080p, 1, 0, 0);
+    mock_vid_heap_out_format = 0xfeU;
+    if (!mem) return 46;
+    if (vid_heap_alloc_calls != 1 || vram_alloc_calls != 1)
+        return 47;
+    if (find_ev(EV_RM_FREE_MEM) < 0 || live_rm_mem != 1 || live_ida_slots != 1)
+        return 48;
+    kms_free_memory(&dev, mem);
+    if (live_bar1_cookies != 0 || live_rm_mem != 0 || live_rm_ctx != 0 ||
+        live_ida_slots != 0 || live_vram_tokens != 0)
+        return 49;
 
     return 0;
 }
