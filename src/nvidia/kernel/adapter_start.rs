@@ -2104,6 +2104,17 @@ fn run_legacy_acr_hs_falcon(
     };
 
     let prep = prepare_legacy_acr_hs_image(guard, pack, acr_bundle, sig_bundle, false, scratch)?;
+
+    // Image/header validation has completed. A mode-3 cold POST may have left PRE_OS
+    // in control of the PMU; reset it before the ACR Falcon upload reuses the PMU.
+    #[cfg(not(nv_rs_edu_guest))]
+    if falcon_base == 0x10_a000 && wpr.is_some() {
+        let key = guard
+            .probe_inputs()
+            .map(|(identity, _)| crate::maxwell_devinit::device_key(identity))
+            .map_err(|_| -5)?;
+        crate::maxwell_devinit::reset_pmu_before_acr(guard, key)?;
+    }
     let PreparedLegacyAcrHs {
         img_len,
         os_code_off,
@@ -4026,17 +4037,6 @@ fn gm200_boot_acr_and_fecs(
     //    confirms Falcon halt so a halt timeout never skips unload based on an unlocked snapshot.
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
     *acr_falcon_halted = false;
-
-    // A mode-3 cold POST may leave PRE_OS in control of the PMU. Reset it
-    // just before ACR uploads the PMU image; this is a no-op for modes 0-2.
-    #[cfg(not(nv_rs_edu_guest))]
-    {
-        let key = guard
-            .probe_inputs()
-            .map(|(identity, _)| crate::maxwell_devinit::device_key(identity))
-            .map_err(|_| -5)?;
-        crate::maxwell_devinit::reset_pmu_before_acr(guard, key)?;
-    }
     let mb0 = run_legacy_acr_hs_falcon(
         guard,
         pack,
