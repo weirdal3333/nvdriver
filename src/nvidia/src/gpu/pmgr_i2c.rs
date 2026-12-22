@@ -744,21 +744,6 @@ pub const fn ina3221_sum_ma_fxp8_8(sum_raw: u16, shunt_fxp8_8: u32) -> i32 {
     ((sum_uv * 256) / (shunt_fxp8_8 as i64)) as i32
 }
 
-pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
-    if shunt_fxp8_8 == 0 {
-        return 0;
-    }
-    let shunt_signed = (shunt_raw as i16) >> 3;
-    if shunt_signed <= 0 {
-        return 0;
-    }
-    let shunt_uv = (shunt_signed as u64) * 40;
-    let bus_mv = ((bus_raw >> 3) as u64) * 8;
-    // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
-    let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
-    ((bus_mv * current_ma) / 1_000) as u32
-}
-
 pub const fn decode_ina3221_telemetry(
     raw: &[u16; 10],
     shunts_fxp8_8: [u32; 3],
