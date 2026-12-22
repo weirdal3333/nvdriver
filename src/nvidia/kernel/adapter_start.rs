@@ -4026,6 +4026,17 @@ fn gm200_boot_acr_and_fecs(
     //    confirms Falcon halt so a halt timeout never skips unload based on an unlocked snapshot.
     let (acr_bundle, sig_bundle) = ChipId::Gm200.acr_firmware_bundles().ok_or(-22)?;
     *acr_falcon_halted = false;
+
+    // A mode-3 cold POST may leave PRE_OS in control of the PMU. Reset it
+    // just before ACR uploads the PMU image; this is a no-op for modes 0-2.
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        let key = guard
+            .probe_inputs()
+            .map(|(identity, _)| crate::maxwell_devinit::device_key(identity))
+            .map_err(|_| -5)?;
+        crate::maxwell_devinit::reset_pmu_before_acr(guard, key)?;
+    }
     let mb0 = run_legacy_acr_hs_falcon(
         guard,
         pack,
@@ -4915,6 +4926,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let mut guard = unsafe { lease.lock_register_io() }?;
+
+    // Opt-in cold POST for an unposted GM200 (notably a passed-through Tesla M40).
+    // Must run before VRAM sizing; the module parameter defaults to off.
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm200_dev_key = if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        crate::maxwell_devinit::device_key(lease.pci_identity()?)
+    } else {
+        0
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        unsafe extern "C" {
+            fn nv_rs_maxwell_devinit() -> u32;
+        }
+        crate::maxwell_devinit::run(&mut guard, gm200_dev_key, unsafe {
+            nv_rs_maxwell_devinit()
+        })?;
+    }
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
