@@ -152,7 +152,11 @@ fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, 
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
-pub(crate) fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
+pub(crate) fn prom_bit_token_pointer(
+    rd32: &mut impl FnMut(u64) -> u32,
+    p: u32,
+    tok_sz: u32,
+) -> u32 {
     if tok_sz >= 8 {
         u32::from_le_bytes([
             prom_u8(rd32, p + 4),
@@ -310,7 +314,9 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
-pub(crate) fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn prom_bit_header_checked(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, true)
 }
 
