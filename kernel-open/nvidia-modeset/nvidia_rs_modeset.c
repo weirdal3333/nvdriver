@@ -9880,7 +9880,8 @@ static int kms_get_crc32(struct nv_rs_kms_device *dev, u32 head,
  * maxSubmitted+sem32 updates) across independent KMS imports and RM `SET_VALUE`/waiter
  * signals of the same REF_MEMORY backing. Always acquired inside ss->lock. */
 
-static u64 kms_semsurf_read_slot_io(struct nv_rs_kms_semsurf *ss, u64 index)
+static bool kms_semsurf_read_slot_checked_io(struct nv_rs_kms_semsurf *ss,
+					     u64 index, u64 *out_val)
 {
 	u64 off = index * KMS_SEMSURF_STRIDE;
 
@@ -9894,6 +9895,7 @@ static u64 kms_semsurf_read_slot_io(struct nv_rs_kms_semsurf *ss, u64 index)
 							   KMS_SEMSURF_MAX_SUBMITTED_OFF);
 			const u32 *sem_ptr = (const u32 *)(ss->sem_va + off);
 			u64 max_sub = 0, sem32 = 0;
+			bool stable = false;
 			int iter;
 
 			for (iter = 0; iter < 16; iter++) {
@@ -9905,16 +9907,44 @@ static u64 kms_semsurf_read_slot_io(struct nv_rs_kms_semsurf *ss, u64 index)
 				rmb();
 				m2 = READ_ONCE(*max_ptr);
 				max_sub = m2;
-				if (m1 == m2)
+				if (m1 == m2) {
+					stable = true;
 					break;
+				}
 			}
+			if (!stable)
+				return false;
 			if ((max_sub & 0xffffffffULL) < sem32 && max_sub >= 0x100000000ULL)
 				max_sub -= 0x100000000ULL;
-			return (max_sub & 0xffffffff00000000ULL) | sem32;
+			*out_val = (max_sub & 0xffffffff00000000ULL) | sem32;
+			return true;
 		}
-		return READ_ONCE(*(const u64 *)(ss->sem_va + off));
+		*out_val = READ_ONCE(*(const u64 *)(ss->sem_va + off));
+		return true;
 	}
+	*out_val = ss->values[index];
+	return true;
+}
+
+static u64 kms_semsurf_read_slot_io(struct nv_rs_kms_semsurf *ss, u64 index)
+{
+	u64 val = 0;
+
+	if (kms_semsurf_read_slot_checked_io(ss, index, &val))
+		return val;
 	return ss->values[index];
+}
+
+static bool kms_semsurf_read_slot_checked_locked(struct nv_rs_kms_semsurf *ss,
+						 u64 index, u64 *out_val)
+{
+	unsigned long io_flags;
+	bool stable;
+
+	io_flags = nv_rs_modeset_semsurf_io_lock();
+	stable = kms_semsurf_read_slot_checked_io(ss, index, out_val);
+	nv_rs_modeset_semsurf_io_unlock(io_flags);
+	return stable;
 }
 
 static u64 kms_semsurf_read_slot_locked(struct nv_rs_kms_semsurf *ss, u64 index)
@@ -10132,7 +10162,15 @@ static bool kms_semsurf_advance_slot_checked_locked(struct nv_rs_kms_semsurf *ss
 			: kms_semsurf_raise_slot_io(ss, index, wait_value,
 						    new_value, &ready);
 	} else {
-		ready = (kms_semsurf_read_slot_io(ss, index) >= wait_value);
+		u64 cur = 0;
+
+		if (kms_semsurf_read_slot_checked_io(ss, index, &cur)) {
+			ready = (cur >= wait_value);
+		} else {
+			ready = false;
+			if (out_contended)
+				*out_contended = true;
+		}
 	}
 	nv_rs_modeset_semsurf_io_unlock(io_flags);
 	if (out_advanced)
@@ -10158,29 +10196,32 @@ static void kms_semsurf_fire_ready_locked(struct nv_rs_kms_semsurf *ss,
 					  struct list_head *ready)
 {
 	struct nv_rs_kms_semsurf_waiter *w, *tmp;
-	bool progressed;
+	bool progressed, contended_any = false;
 	u32 passes = 0U;
 
 	do {
 		progressed = false;
 		list_for_each_entry_safe(w, tmp, &ss->waiters, link) {
 			bool advanced = false;
+			bool contended = false;
 
 			if (w->index >= ss->count)
 				continue;
-			if (kms_semsurf_advance_slot_locked(ss, w->index, w->wait_value,
-							    w->has_new_value, w->new_value,
-							    &advanced)) {
+			if (kms_semsurf_advance_slot_checked_locked(ss, w->index, w->wait_value,
+								    w->has_new_value, w->new_value,
+								    &advanced, &contended)) {
 				if (advanced)
 					progressed = true;
 				kms_semsurf_unlink_local(ss, w);
 				list_add_tail(&w->link, ready);
+			} else if (contended) {
+				contended_any = true;
 			}
 		}
 		passes++;
 	} while (progressed && passes < KMS_SEMSURF_FIRE_PASS_BUDGET);
 
-	if (progressed && !list_empty(&ss->waiters))
+	if ((progressed || contended_any) && !list_empty(&ss->waiters))
 		kms_semsurf_schedule_continuation_locked(ss);
 }
 
@@ -11825,31 +11866,35 @@ static int kms_semsurf_arm(struct nv_rs_kms_semsurf *ss,
 		kfree(w);
 		return -ENODEV;
 	}
-	if (kms_semsurf_read_slot_locked(ss, index) >= wait_value) {
-		if (!ss->sem_va && post > ss->values[index]) {
-			kfree(w);
-			kms_semsurf_publish_unlock(ss, index, post, flags);
-			return 1;
-		}
-		if (ss->sem_va && post > wait_value) {
-			LIST_HEAD(ready);
-			bool advanced = kms_semsurf_advance_slot_locked(ss, index, wait_value,
-									true, post, NULL);
-			if (advanced) {
-				kms_semsurf_fire_ready_locked(ss, &ready);
-				spin_unlock_irqrestore(&ss->lock, flags);
+	{
+		u64 cur = 0;
+
+		if (kms_semsurf_read_slot_checked_locked(ss, index, &cur) && cur >= wait_value) {
+			if (!ss->sem_va && post > ss->values[index]) {
 				kfree(w);
-				kms_semsurf_dispatch_ready(&ready);
+				kms_semsurf_publish_unlock(ss, index, post, flags);
 				return 1;
 			}
-			/* Contested 32/64-bit CAS: fall through and arm as an auto-update waiter. */
-			w->new_value = post;
-			w->has_new_value = true;
-			goto arm_local_waiter;
+			if (ss->sem_va && post > wait_value) {
+				LIST_HEAD(ready);
+				bool advanced = kms_semsurf_advance_slot_locked(ss, index, wait_value,
+										true, post, NULL);
+				if (advanced) {
+					kms_semsurf_fire_ready_locked(ss, &ready);
+					spin_unlock_irqrestore(&ss->lock, flags);
+					kfree(w);
+					kms_semsurf_dispatch_ready(&ready);
+					return 1;
+				}
+				/* Contested 32/64-bit CAS: fall through and arm as an auto-update waiter. */
+				w->new_value = post;
+				w->has_new_value = true;
+				goto arm_local_waiter;
+			}
+			spin_unlock_irqrestore(&ss->lock, flags);
+			kfree(w);
+			return 1; /* Already signaled. */
 		}
-		spin_unlock_irqrestore(&ss->lock, flags);
-		kfree(w);
-		return 1; /* Already signaled. */
 	}
 arm_local_waiter:
 	if (ss->waiter_count >=

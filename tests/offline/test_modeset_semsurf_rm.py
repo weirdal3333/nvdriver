@@ -28,7 +28,9 @@ class ModesetSemSurfRmTests(unittest.TestCase):
             for sig in (
                 "static void kms_semsurf_put(",
                 "static void kms_semsurf_waiter_put(",
+                "static bool kms_semsurf_read_slot_checked_io(",
                 "static u64 kms_semsurf_read_slot_io(",
+                "static bool kms_semsurf_read_slot_checked_locked(",
                 "static u64 kms_semsurf_read_slot_locked(",
                 "static bool kms_semsurf_atomic_raise_u64(",
                 "static void kms_semsurf_write_slot_io(",

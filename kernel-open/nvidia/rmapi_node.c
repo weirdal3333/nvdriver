@@ -810,6 +810,7 @@ struct nv_rs_rmapi_gpu_node {
     bool wb_ho_tracked;
     bool pascal_userd_gpu;
     bool maxwell_userd_gpu;
+    u64 userd_va_base;
     bool userd_runtime_live;
     bool userd_pm_lost;
     bool dyn_bar1_runtime_live;
@@ -10038,19 +10039,39 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
     return live;
 }
 
+static bool nv_rs_rmapi_userd_expected_base(struct nv_rs_rmapi_file *context, u32 gpu_id,
+                                            u64 *base_out)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+    unsigned long flags;
+    u64 base = 0;
+    bool ok;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    ok = node->live && node->generation == context->generation &&
+        node->gpu_id == gpu_id &&
+        (node->pascal_userd_gpu || node->maxwell_userd_gpu) &&
+        node->userd_va_base != 0 && IS_ALIGNED(node->userd_va_base, PAGE_SIZE);
+    if (ok)
+        base = node->userd_va_base;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (ok)
+        *base_out = base;
+    return ok;
+}
+
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                                    u64 owner, u32 block, u64 *address, u64 *cookie)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
     struct file *target;
+    u64 expected_base = 0;
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
-        !length || length > 0x200 - (offset & 0x1ff) ||
-        ((offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE &&
-         (offset & PAGE_MASK) != 0x0f000000ULL + (u64)block * PAGE_SIZE))
+        !length || length > 0x200 - (offset & 0x1ff))
         return status;
     target = fget(descriptor);
     if (!target)
@@ -10063,6 +10084,9 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     if (!context || (context->control && context->control != source->file) ||
         nv_rs_dyn_bar1_file_busy(context) ||
         !nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+        !nv_rs_rmapi_userd_expected_base(context, gpu_id, &expected_base) ||
+        (u64)block > (U64_MAX - expected_base) / PAGE_SIZE ||
+        (offset & PAGE_MASK) != expected_base + (u64)block * PAGE_SIZE ||
         !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                      offset & PAGE_MASK, PAGE_SIZE, offset,
                                      &io_phys, &user_addr) ||
@@ -10582,6 +10606,8 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
         if (node->live && node->gpu_id == gpu_id) {
             node->userd_runtime_live = false;
             node->userd_pm_lost |= pm_lost;
+            if (!node->pascal_userd_gpu)
+                node->userd_va_base = 0;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -10592,6 +10618,28 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
     nv_rs_rmapi_revoke_dyn_bar1_runtime(gpu_id, pm_lost);
+}
+
+void nv_rs_rmapi_runtime_userd_set_base(u32 gpu_id, u64 va_base)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (!node->pascal_userd_gpu && !node->maxwell_userd_gpu)
+            continue;
+        node->userd_va_base = IS_ALIGNED(va_base, PAGE_SIZE) ? va_base : 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
 /* Only a successful runtime activation opens admission. PM resume clears the
@@ -13504,9 +13552,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
-        /* GM200 maps BAR1 USERD at 0x0f000000 inside evo_display's BAR1 page tables
-         * without taking over the 240 MiB identity window. */
+        /* GM200 maps BAR1 USERD in the top 16 MiB slot of evo_display's BAR1 page tables
+         * without taking over the identity window (actual va_base published on activation). */
         node->maxwell_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x120;
+        node->userd_va_base = node->pascal_userd_gpu ? 0x200000ULL : 0ULL;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
@@ -13533,6 +13582,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(node, &dropped_gsp_gpu);
         node->userd_runtime_live = false;
+        node->userd_va_base = 0;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
         node->dyn_bar1_configured = false;

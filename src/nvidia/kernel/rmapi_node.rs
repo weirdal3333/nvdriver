@@ -4398,13 +4398,19 @@ pub(crate) unsafe fn activate_legacy_runtime(
             (legacy_pma_base, legacy_pma_limit),
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
-        if (&*ptr::addr_of!(LIVE_ENGINES))
+        if let Some(va_base) = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1())
+            .and_then(|engine| {
+                engine
+                    .has_pascal_userd_bar1()
+                    .then(|| engine.pascal_userd_va_base())
+            })
         {
             unsafe extern "C" {
+                fn nv_rs_rmapi_runtime_userd_set_base(gpu_id: u32, va_base: u64);
                 fn nv_rs_rmapi_runtime_userd_ready(gpu_id: u32, verified_pm_resume: bool);
             }
+            nv_rs_rmapi_runtime_userd_set_base(gpu_id, va_base);
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
         }
     }

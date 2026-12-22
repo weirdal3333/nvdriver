@@ -3098,7 +3098,7 @@ impl LiveEngine {
             let _ = self.pci_read32_checked(u64::from(PMC_INTR_EN_0))?;
             // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
             self.pci_write32_checked(0x2100, u32::MAX)?;
-            self.pci_write32_checked(0x2140, 0x2000_0100)?; // NV_PFIFO_INTR_EN_0: PBDMA_INTR | SCHED_ERROR
+            self.pci_write32_checked(0x2140, 0x3000_0100)?; // NV_PFIFO_INTR_EN_0: PBDMA_INTR | MMU_FAULT | SCHED_ERROR
             for p in 0..3u64 {
                 let base = 0x4_0000 + p * 0x2000;
                 // `_nv027979rm`: clear PBDMA INTR_STALL bit 11 (`ACQUIRE`) before arming.
@@ -12998,6 +12998,10 @@ impl LiveEngine {
 
     pub(crate) fn has_pascal_userd_bar1(&self) -> bool {
         self.pascal_userd_bar1.is_some()
+    }
+
+    pub(crate) fn pascal_userd_va_base(&self) -> u64 {
+        self.pascal_userd_bar1.map_or(0, |b| b.va_base)
     }
 
     /// True when Pascal USERD took over `BAR1_BLOCK` (no framebuffer identity window).
