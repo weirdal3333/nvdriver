@@ -80,6 +80,8 @@ struct Mock {
     /// When true, `destroy_gpu_va_space` keeps the tree alive (modelling deferred root retirement
     /// or pending TLB invalidation) until [`Self::complete_deferred_destroy`] runs.
     defer_destroy: bool,
+    /// When true, `flush_channel_resources` records a log entry and honors `self.fail`.
+    log_channel_flushes: bool,
     /// The page tree of each GPU VA space, as the kernel backend keeps them (`uvm_node.rs`):
     /// destroyed with the GPU VA space unless kept, with what unconfirmed stops made of it and
     /// the VA ranges mapped in it (external mappings and managed memory only).
@@ -87,6 +89,11 @@ struct Mock {
     /// The live references `pin_external` gave (not logged).
     pins: Vec<u32>,
     next_pin: u32,
+    /// The `(GPU VA space, channel)` registrations `add_user_channel` entered in the fault
+    /// handler's instance table (not logged), as the kernel's table keeps them: one entry per
+    /// channel token, a second insert replacing the first, and a removal taking only the entry
+    /// of its own GPU VA space.
+    instance_table: Vec<(u64, u64)>,
 }
 
 struct MockTree {
@@ -464,6 +471,15 @@ impl Backend for Mock {
             format!("map_channel_resource {token:x} {} {va:x}", resource.id),
         ))
     }
+    fn flush_channel_resources(&mut self, token: u64) -> Result<NvStatus, Unavailable> {
+        if self.log_channel_flushes {
+            return Ok(self.step(
+                "flush_channel_resources",
+                format!("flush_channel_resources {token:x}"),
+            ));
+        }
+        Ok(status::OK)
+    }
     fn unmap_channel_resource(
         &mut self,
         token: u64,
@@ -472,6 +488,24 @@ impl Backend for Mock {
     ) -> Result<(), Unavailable> {
         self.log
             .push(format!("unmap_channel_resource {token:x} {va:x} {size:x}"));
+        Ok(())
+    }
+    fn add_user_channel(
+        &mut self,
+        gpu_va_space: u64,
+        _rm: &RmUserObject,
+        channel: u64,
+    ) -> Result<NvStatus, Unavailable> {
+        if let Some(("add_user_channel", result)) = self.fail {
+            return Ok(result);
+        }
+        self.instance_table.retain(|&(_, token)| token != channel);
+        self.instance_table.push((gpu_va_space, channel));
+        Ok(status::OK)
+    }
+    fn remove_user_channel(&mut self, gpu_va_space: u64, channel: u64) -> Result<(), Unavailable> {
+        self.instance_table
+            .retain(|&entry| entry != (gpu_va_space, channel));
         Ok(())
     }
     fn bind_channel(
@@ -2183,6 +2217,89 @@ fn replacement_gpu_on_a_reused_minor_does_not_share_the_old_parent_slot() {
     assert_eq!(mock.gpu_slots.slot(&UUID_B), None);
 }
 
+/// uvm_register_channel: the channel enters the fault handler's instance table only once its
+/// registration is admitted (uvm_parent_gpu_add_user_channel, before the bind), and leaves it when
+/// it is detached or its own registration fails afterwards; a refused duplicate touches neither,
+/// and a failed add fails the registration.
+#[test]
+fn only_an_admitted_channel_enters_and_leaves_the_instance_table() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        status::INVALID_CHANNEL.0
+    );
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
+    // a bind that fails takes out the entry its own registration made
+    mock.fail = Some(("bind_channel", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
+        status::NO_MEMORY.0
+    );
+    mock.fail = None;
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x84), 0);
+    assert!(mock.instance_table.is_empty());
+    // a full instance table refuses the registration before the bind (stock's
+    // `goto error_under_read`), so no registered channel is missing from it
+    mock.taken();
+    mock.fail = Some(("add_user_channel", status::NO_MEMORY));
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x86, 0, 0),
+        status::NO_MEMORY.0
+    );
+    mock.fail = None;
+    assert!(mock.instance_table.is_empty());
+    assert_eq!(
+        mock.taken(),
+        ["retain_channel 101 86", "release_channel 9086"]
+    );
+    // and the handles can register once the table has room
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x86, 0, 0),
+        0
+    );
+    assert_eq!(mock.instance_table, [(0x101, 0x9086)]);
+}
+
+/// A detach takes out only its own registration's entry: once RM freed the channel and a
+/// registration in another GPU VA space entered the reused handles (replacing this one's entry),
+/// detaching the old registration leaves the newer entry in place.
+#[test]
+fn a_detach_never_removes_another_gpu_va_spaces_entry_of_the_same_handles() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
+    // another UVM file's GPU VA space registered the reused RM handles
+    mock.instance_table = vec![(0x202, 0x9084)];
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x84), 0);
+    assert_eq!(mock.instance_table, [(0x202, 0x9084)]);
+}
+
+/// nvGpuOpsVerifyChannel (nv_gpu_ops.c:10034-10093): the retained channel must run in the RM VA
+/// space its GPU VA space was registered with.
+#[test]
+fn a_channel_is_retained_only_in_the_rm_va_space_of_its_gpu_va_space() {
+    let verify = verify_channel_va_space;
+    assert_eq!(verify(Some((1, 7)), (1, 7)), status::OK);
+    // a channel of another RM VA space on the same GPU
+    assert_eq!(verify(Some((1, 7)), (1, 8)), status::INVALID_CHANNEL);
+    // a channel without a known VA space never matches, nor does an unnamed one
+    assert_eq!(verify(Some((1, 7)), (1, 0)), status::INVALID_CHANNEL);
+    assert_eq!(verify(Some((1, 0)), (1, 0)), status::INVALID_CHANNEL);
+    // a channel on another GPU
+    assert_eq!(verify(Some((1, 7)), (2, 9)), status::OTHER_DEVICE_FOUND);
+    // no page tree carries the GPU VA space's name
+    assert_eq!(verify(None, (1, 7)), status::OBJECT_NOT_FOUND);
+}
+
 #[test]
 fn channels_follow_uvm_register_channel() {
     let (mut file, mut mock) = ready();
@@ -2200,6 +2317,7 @@ fn channels_follow_uvm_register_channel() {
         mock.taken(),
         ["retain_channel 101 84", "bind_channel 9084 "]
     );
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
     // find_user_channel: the same (client, channel) pair again is NV_ERR_INVALID_CHANNEL.
     assert_eq!(
         register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
@@ -2209,6 +2327,8 @@ fn channels_follow_uvm_register_channel() {
         mock.taken(),
         ["retain_channel 101 84", "release_channel 9084"]
     );
+    // the refused duplicate neither entered the instance table nor removed the registered channel
+    assert_eq!(mock.instance_table, [(0x101, 0x9084)]);
     mock.fail = Some(("retain_channel", status::INVALID_CHANNEL));
     assert_eq!(
         register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
@@ -8601,5 +8721,99 @@ fn managed_unmap_gpu_distinguishes_cpu_migrate_from_explicit_revoke() {
     assert_eq!(
         core::mem::take(&mut mock.managed_unmap_reasons),
         vec![ManagedUnmapReason::CpuMigrate]
+    );
+}
+
+#[test]
+fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
+    let (mut file, mut mock) = ready();
+    mock.log_channel_flushes = true;
+    let buffers = vec![
+        resource(0, 0x1000, 0x2345, 0x1000),
+        resource(2, 0x1_0000, 0x1000, 0x1000),
+        resource(4, 0x1000, 0x1_0001, 0x10000),
+    ];
+    mock.channels = vec![
+        (0x60, Some(5), buffers.clone()),
+        (0x66, Some(5), buffers.clone()),
+        (0x70, None, buffers),
+    ];
+    mock.taken();
+
+    // First channel in a TSG maps 3 new resources, flushes TLBs once, then binds.
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 60",
+            "map_channel_resource 101 2 205610000",
+            "map_channel_resource 101 4 205620000",
+            "map_channel_resource 101 0 205601000",
+            "flush_channel_resources 101",
+            "bind_channel 9060 2@205610000,4@205620000,0@205601000",
+        ]
+    );
+
+    // Second channel in the same TSG shares all 3 ranges -> zero new maps and zero TLB flush.
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x66,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 66",
+            "bind_channel 9066 2@205610000,4@205620000,0@205601000",
+        ]
+    );
+
+    // Batched TLB flush failure skips add_user_channel and bind_channel, and unmaps all newly created resources.
+    let timeout = crate::rmapi::status::TIMEOUT;
+    mock.fail = Some(("flush_channel_resources", timeout));
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x70,
+            0x2_0560_1000,
+            0x10_0000
+        ),
+        timeout.0
+    );
+    assert!(
+        mock.instance_table.iter().all(|&(_, ch)| ch != 0x9070),
+        "failed batched TLB flush must not register channel in fault instance table"
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "retain_channel 101 70",
+            "map_channel_resource 101 2 205640000",
+            "map_channel_resource 101 4 205650000",
+            "map_channel_resource 101 0 205604000",
+            "flush_channel_resources 101",
+            "unmap_channel_resource 101 205640000 1000",
+            "unmap_channel_resource 101 205650000 20000",
+            "unmap_channel_resource 101 205604000 3000",
+            "release_channel 9070",
+        ]
     );
 }

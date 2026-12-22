@@ -183,6 +183,13 @@ pub trait Objects {
     fn client_control(&mut self, _client: u32, _cmd: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
     }
+    /// After a constructor failed: whether `child`, an internal child it was granted, still exists. Stock allocates
+    /// internal children through `pRmApi->Alloc`, so they are RM objects of their own, and one under an object that
+    /// outlives the failed constructor stays (the SYNC and ASYNC shares `kchangrpapiSetLegacyMode` adds to an
+    /// existing channel group, which stays in legacy mode whatever happens to the channel afterwards).
+    fn keeps_internal_child(&self, _child: &ObjectRef) -> bool {
+        false
+    }
 }
 
 /// No class other than the client is available: constructors and controls answer
@@ -234,11 +241,22 @@ pub enum ControlPlan {
     Copy(usize),
 }
 
-/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`),
-/// so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
+/// Classes whose NVOC `resCanCopy` method is `NV_FALSE` (`g_mig_{config,monitor}_session_nvoc.h`;
+/// `NV9010_VBLANK_CALLBACK` inherits `resCanCopy_IMPL`, 615 `g_vblank_callback_nvoc.c:231`,
+/// `rs_resource.c:335`), so stock `serverCopyResource` (`rs_server.c:1725-1729`) and `RmExportObject`
 /// (`rmobjexportimport.c:499-506`) reject duplication/export with `NV_ERR_INVALID_ARGUMENT`.
 pub(crate) const fn is_non_copyable_class(class: u32) -> bool {
-    matches!(class, 0xc639 | 0xc640)
+    matches!(class, 0xc639 | 0xc640 | 0x9010)
+}
+
+/// Classes that take no child objects here. `NV9010_VBLANK_CALLBACK` is a CPU-only reservation whose release must
+/// stay a leaf free: no pending-free list growth and no event cancellation (which waits for a running callback) under
+/// the RM locks. Stock accepts any-parent classes such as events (`0x78`) beneath a `VblankCallback`
+/// (`eventapiConstruct_IMPL` checks only `hSrcResource`); no stock caller does so, and nvidia-modeset allocates none.
+/// Allocation, duplication, import, internal duplicates and mirroring beneath it are refused with
+/// `NV_ERR_INVALID_OBJECT_PARENT`.
+pub(crate) const fn is_childless_class(class: u32) -> bool {
+    matches!(class, 0x9010)
 }
 
 /// Validated destination/source authorization and `resCanCopy` state produced by
@@ -354,6 +372,23 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// R610 (610.43.03) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from `libnvidia-ml.so.610.43.03` captures on a CMP 50HX (stock 610.43.03 and nvdriver).
+/// Only the controls with a verified translation are listed; other 610 resizes stay refused.
+pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_0102 => Some(580),
+        0x2080_9019 => Some(12_336),
+        0x2080_a0a7 => Some(17_676),
+        0x2080_a0a8 => Some(32_908),
+        0x2080_a06e => Some(12),
+        0x2080_a613 => Some(79_936),
+        0x2080_a618 => Some(20_000),
+        0x2080_a61a => Some(13_840),
+        _ => None,
+    }
+}
+
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
 /// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
@@ -366,9 +401,10 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+/// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r610_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 
@@ -1011,7 +1047,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if is_non_copyable_class(src.class) {
             return Err(status::INVALID_ARGUMENT);
         }
-        if !parent_in_server {
+        if !parent_in_server || self.childless_parent(dst_client, dst_parent) {
             return Err(status::INVALID_OBJECT_PARENT);
         }
         if !self.parent_depth_ok(dst_client, dst_parent) {
@@ -1102,6 +1138,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INVALID_CLIENT);
         };
         if !self.object_exists(dst_client, dst_parent)
+            || self.childless_parent(dst_client, dst_parent)
             || !self.parent_depth_ok(dst_client, dst_parent)
         {
             return Err(status::INVALID_OBJECT_PARENT);
@@ -1226,6 +1263,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return Err(status::INVALID_CLIENT);
         }
         if !self.object_exists(dst_client, dst_parent)
+            || self.childless_parent(dst_client, dst_parent)
             || !self.parent_depth_ok(dst_client, dst_parent)
         {
             return Err(status::INVALID_OBJECT_PARENT);
@@ -1389,6 +1427,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         handle == client || self.resource_slot(client, handle).is_some()
     }
 
+    /// Whether `(client, parent)` is a resource of a class that takes no children ([`is_childless_class`]).
+    fn childless_parent(&self, client: u32, parent: u32) -> bool {
+        self.resource_slot(client, parent)
+            .and_then(|slot| self.resources[slot])
+            .is_some_and(|resource| is_childless_class(resource.class))
+    }
+
     /// `_serverCreateEntryAndLockForNewClient` with a zero handle: the index advances once
     /// per attempt; inside a bucket an occupied handle moves on by the bucket count; leaving
     /// the handle prefix means trying the next index.
@@ -1548,6 +1593,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_CLASS;
         }
         if let Some(parent) = parent {
+            if is_childless_class(parent.class) {
+                return status::INVALID_OBJECT_PARENT;
+            }
             if !descriptor.multi_instance {
                 let parent_has_children = parent.handle == request.root
                     || self
@@ -1708,6 +1756,48 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             entry.generator = generator;
         }
         if constructed != status::OK {
+            // An internal child the failed constructor left in place under an object that exists (not the failed
+            // object, nor a child of it) is recorded as on success: its handle stays taken and its parent frees it.
+            for (child, parent, class) in pending.iter().take(count) {
+                let Some(descriptor) = resources::lookup(*class) else {
+                    continue;
+                };
+                let child = ObjectRef {
+                    client: request.root,
+                    handle: *child,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                };
+                if *parent == handle
+                    || !self.object_exists(request.root, *parent)
+                    || !objects.keeps_internal_child(&child)
+                {
+                    continue;
+                }
+                // Room was held for every granted child, so a slot after the hint is free; without one the child is
+                // destroyed rather than left without a record.
+                let Some(child_slot) = self.resources.alloc_slot() else {
+                    objects.destruct(&child);
+                    continue;
+                };
+                self.insert_resource_at(
+                    child_slot,
+                    Resource {
+                        instance_id: 0,
+                        client: request.root,
+                        handle: child.handle,
+                        parent: child.parent,
+                        class: child.class,
+                        internal_class: child.internal_class,
+                        high_priority: descriptor.free_priority != 0,
+                        invalidated: false,
+                        shared_all: false,
+                        shared_pid: 0,
+                        child_count: 0,
+                    },
+                );
+            }
             // the slot `alloc_resource_slot` took stays empty: the next allocation takes it again
             self.resources.release_empty(slot);
             return if depth_exceeded && constructed == status::INSUFFICIENT_RESOURCES {
@@ -1718,28 +1808,31 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         self.insert_resource_at(slot, resource);
         for (handle, parent, class) in pending.iter().take(count) {
-            let Some(descriptor) = resources::lookup(*class) else {
-                continue;
+            // Room was held for every granted child; a class without a record (no constructor asks for one) or a
+            // slot gone missing is not skipped: the new object and the children inserted so far are freed again,
+            // its destructor undoing what the constructor did, and the allocation fails.
+            let child = resources::lookup(*class).zip(self.resources.alloc_slot());
+            let Some((descriptor, child_slot)) = child else {
+                self.build_free_order(request.root, Some(slot), objects);
+                self.destroy_listed(Some(slot), objects);
+                return status::INSUFFICIENT_RESOURCES;
             };
-            // room was held for every granted child: the next empty slot after the hint, whose list entry exists
-            if let Some(child_slot) = self.resources.alloc_slot() {
-                self.insert_resource_at(
-                    child_slot,
-                    Resource {
-                        instance_id: 0,
-                        client: request.root,
-                        handle: *handle,
-                        parent: *parent,
-                        class: *class,
-                        internal_class: descriptor.internal_class,
-                        high_priority: descriptor.free_priority != 0,
-                        invalidated: false,
-                        shared_all: false,
-                        shared_pid: 0,
-                        child_count: 0,
-                    },
-                );
-            }
+            self.insert_resource_at(
+                child_slot,
+                Resource {
+                    instance_id: 0,
+                    client: request.root,
+                    handle: *handle,
+                    parent: *parent,
+                    class: *class,
+                    internal_class: descriptor.internal_class,
+                    high_priority: descriptor.free_priority != 0,
+                    invalidated: false,
+                    shared_all: false,
+                    shared_pid: 0,
+                    child_count: 0,
+                },
+            );
         }
         status::OK
     }
@@ -1750,6 +1843,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// table as it will be is taken first, so the table grows only with its list room held and a failure changes
     /// nothing later allocations depend on. All or nothing: `INTERNAL_PER_REQUEST` children (the most one constructor
     /// asks for) when that room is held, else 0, so a constructor that needs none is never refused for want of it.
+    /// A constructor is therefore either granted every child it asks for or refused at its first request, before it has
+    /// changed any existing object on the strength of an earlier grant (a channel that turned an existing group legacy
+    /// with two shares and was then refused its physical channel would leave the group holding shares nobody recorded).
     fn reserve_internal_children(&mut self) -> usize {
         let need = INTERNAL_PER_REQUEST;
         let grow = need - self.resources.free_after_hint(need);
@@ -1790,7 +1886,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(parent_obj) = self.object(root, parent) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if !descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class) {
+        if is_childless_class(parent_obj.class)
+            || (!descriptor.any_parent && !descriptor.parents.contains(&parent_obj.internal_class))
+        {
             return status::INVALID_OBJECT_PARENT;
         }
         if !self.parent_depth_ok(root, parent_obj.handle) {
@@ -2518,6 +2616,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
+        // R610-only parameter sizes are translated onto the 580 layout by the GSP route
+        // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
+        // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
+        // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
+        // instead, keeping the plan admission that lets the GSP route translate it.
+        if active == abi::Abi::R580
+            && r610_resized_control(request.cmd) == Some(request.params_size)
+            && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
+        {
+            return status::NOT_SUPPORTED;
+        }
         // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
         // privilege flags, and access_right of the exported method. The deprecated v1
         // converters above have no exported method of their own; they keep their synthetic
@@ -2551,6 +2660,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
+            client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {

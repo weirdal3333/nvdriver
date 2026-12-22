@@ -330,7 +330,7 @@ pub const CMD_NVLINK_SYNC_LINKS: u32 = 0x2080_303a;
 pub const CMD_GRMGR_FS_INFO: u32 = 0x2080_3801;
 
 /// Commands on GPU-bound objects that have a body here.
-pub const IMPLEMENTED: [u32; 2077] = [
+pub const IMPLEMENTED: [u32; 2076] = [
     CMD_DEBUG_SET_EXCEPTION_MASK,
     CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
     CMD_NUM_SUBDEVICES,
@@ -1543,7 +1543,6 @@ pub const IMPLEMENTED: [u32; 2077] = [
     ctrl_ext7::CMD_ROOT_0A03,
     ctrl_ext7::CMD_ROOT_0B01,
     ctrl_ext7::CMD_ROOT_0B03,
-    ctrl_ext7::CMD_ROOT_0B04,
     ctrl_ext7::CMD_ROOT_0B05,
     ctrl_ext7::CMD_ROOT_0C02,
     ctrl_ext7::CMD_ROOT_0C03,
@@ -2808,6 +2807,10 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// Whether the VBIOS Fan Cooler Table (`BIT 'P'` slot `0x58`) constructs at least one
+    /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
+    /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
+    pub vbios_fan_cooler_built: Option<bool>,
     /// Live shared thermal fan PWM duty (`NV_THERM_PWM0`/`PWM1` `0x200d8`/`0x200dc`)
     /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
     pub live_fan_pwm_fxp16: Option<u32>,
@@ -3131,6 +3134,7 @@ impl GpuFacts {
             live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
+            vbios_fan_cooler_built: None,
             live_fan_pwm_fxp16: None,
             live_ecc_dram_sbe: 0,
             live_ecc_dram_dbe: 0,
@@ -3243,6 +3247,49 @@ impl GpuFacts {
             self.mmu_format(),
             !matches!(family, Some(ArchFamily::Maxwell1)),
         )
+    }
+    /// Total usable framebuffer size, including the driver's existing 512 MiB fallback
+    /// above the managed video region when the explicit total is not known.
+    pub fn usable_vram_bytes(&self) -> u64 {
+        if self.vram_total_bytes != 0 {
+            self.vram_total_bytes
+        } else {
+            self.video
+                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
+        }
+    }
+    /// Stock `_nv057824rm`'s `0x20800188` answer for chips whose GMMU page properties
+    /// are modeled here. Stock's `_nv040816rm` fallback returns 128 KiB when KernelGmmu
+    /// `+0x4e8` is set (GM200/GM204/GM206, from `_nv054326rm`), otherwise KernelGmmu `+0x498`.
+    /// On GM107/GM108, `_nv040636rm` computes `+0x498` from the same framebuffer threshold as
+    /// `gpu+0x92c`, so the handler reuses `sparse_texture_compute_default` there.
+    /// `_nv040666rm` is the KernelGmmu `ConstructEngine` body; when existing
+    /// `gpu+0x52fc` (`cache_only_mode`)
+    /// is set it clears the `+0x6728/+0x6729` tiers. This runs after GPU construction and
+    /// before GMMU InitLocked/Load. The dormant confidential-compute 2 MiB override,
+    /// registry `RMFermiBigPageSize` (`+0x4e0`) and
+    /// `RmDisableBigPagePerAddressSpace` (clears `+0x4e8`), and the `gpu+0x965` bypass value,
+    /// are not modeled. [E] GV100 returns 2 MiB in all three
+    /// stock UVM input states (the recorded GV100 stock UVM replies).
+    pub fn max_supported_page_size(&self) -> u64 {
+        let [architecture, implementation, _] = self.arch();
+        match (architecture, implementation) {
+            (0x120, 0 | 4 | 6) => 0x2_0000,
+            (0x110, 7 | 8) => {
+                if ctrl_ext::sparse_texture_compute_default(
+                    architecture,
+                    implementation,
+                    self.usable_vram_bytes(),
+                ) {
+                    0x2_0000
+                } else {
+                    0x1_0000
+                }
+            }
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) if !self.props.cache_only_mode => 0x20_0000,
+            (0x130, 0 | 2 | 4 | 6 | 7 | 8) | (0x140, 0) => u64::from(self.default_big_page()),
+            _ => 0,
+        }
     }
     /// The space a device of VA mode 0 or 1 is constructed with on this chip.
     pub fn default_space(&self) -> VaSpace {
@@ -3937,7 +3984,7 @@ pub(super) fn gpu_info_v2_for_gpu(
     params: &mut [u8],
 ) -> NvStatus {
     let max_count = params.len().saturating_sub(4) / 8;
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > max_count {
         return status::INVALID_ARGUMENT;
     }
@@ -4069,7 +4116,7 @@ fn bus_info_v2_for_family(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     params: &mut [u8],
 ) -> NvStatus {
-    let count = get(params, 0) as usize;
+    let count = crate::le::get::u32(params, 0).unwrap_or(0) as usize;
     if count == 0 || count > BUS_INFO_MAX_LIST_SIZE || params.len() < 4 + 8 * count {
         return status::INVALID_ARGUMENT;
     }
@@ -4203,10 +4250,11 @@ fn fb_info_index_val(
 fn fb_topology_for_gpu(gpu: &GpuFacts, fb_geo: Option<FbGeometry>) -> Option<FbTopology> {
     if let Some(topo) = gpu.fb_topology {
         Some(topo)
-    } else if gpu.is_ga10x() {
+    } else if gpu.uses_gsp_rm() {
         // Without board-specific GPU/GSP topology (`gpu.fb_topology`), return `None`
         // (so topology queries return `NOT_SUPPORTED`) rather than guessing full-die defaults
-        // for cut-down GA102/GA103/GA104/GA106/GA107 boards.
+        // for cut-down GA102/GA103/GA104/GA106/GA107 boards or GV100 HBM2 geometry for
+        // Turing and newer GSP-RM GPUs (whose live framebuffer geometry is GDDR6/other).
         None
     } else {
         let geo = fb_geo.unwrap_or_else(FbGeometry::gv100_default);
@@ -4259,16 +4307,12 @@ fn dispatch_fb_info<A: RmAlloc>(
     };
     let (usable_vram, explicit_heap) = if gpu.vram_total_bytes != 0 {
         (
-            gpu.vram_total_bytes,
+            gpu.usable_vram_bytes(),
             gpu.video
                 .map(|v| v.last.saturating_sub(v.base).saturating_add(1)),
         )
     } else {
-        (
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000)),
-            None,
-        )
+        (gpu.usable_vram_bytes(), None)
     };
     let stats = match gpu.video {
         Some(v) => memory_table
@@ -4638,7 +4682,27 @@ pub fn patch_fb_info_v2_gsp_reply(
     );
 }
 
-/// Same as [`patch_fb_info_v2_gsp_reply`], plus dynamic BAR1 availability indices
+/// Stock 580.178.04 `FB_GET_INFO_V2` BAR1 availability for a `bar1_size_bytes` aperture, as
+/// `(avail_bytes, max_contiguous_bytes)` for [`patch_fb_info_v2_gsp_reply_with_bar1`].
+///
+/// Stock on a 256 MiB BAR1 board (`10de:1e30`) answers `BAR1_AVAIL_SIZE` (`0x1d`) 259,456 KiB
+/// and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` (`0x1f`) 259,392 KiB: 2,688 KiB and 2,752 KiB below
+/// the aperture, keeping the 64 KiB gap between them. Below a 1 MiB aperture this uses the
+/// same 32 GiB fallback aperture as `fb_info_bar1_kib`.
+pub fn turing_580_bar1_avail_stats(bar1_size_bytes: u64) -> (u64, u64) {
+    const STOCK_BAR1_AVAIL_DEDUCTION_KIB: u32 = 2_688;
+    const STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB: u32 = 2_752;
+    let bar1_kib = if bar1_size_bytes >= (1u64 << 20) {
+        (bar1_size_bytes >> 10).min(u64::from(u32::MAX)) as u32
+    } else {
+        0x200_0000
+    };
+    let avail_kib = bar1_kib.saturating_sub(STOCK_BAR1_AVAIL_DEDUCTION_KIB);
+    let max_contig_kib = bar1_kib.saturating_sub(STOCK_BAR1_MAX_CONTIG_DEDUCTION_KIB);
+    (u64::from(avail_kib) << 10, u64::from(max_contig_kib) << 10)
+}
+
+/// Same as [`patch_fb_info_v2_gsp_reply`], plus BAR1 availability indices
 /// (`BAR1_AVAIL_SIZE` `0x1d` and `BAR1_MAX_CONTIGUOUS_AVAIL_SIZE` `0x1f`, in KiB) when
 /// `bar1_stats` is `Some((avail_bytes, max_contiguous_bytes))`.
 pub fn patch_fb_info_v2_gsp_reply_with_bar1(
@@ -10314,6 +10378,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     lock,
                     pages,
                     writable: attr2 & 0x40_0000 == 0,
+                    gpu_cacheable: memory::attr2_gpu_cacheable(attr2),
                 },
                 p2p: 0,
                 device_read_only: attr2 & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
@@ -10487,6 +10552,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gpus: &*self.gpus,
             device: Some(device),
         };
+        // Check the VA before creating the GSP placeholder. The kernel selects
+        // the VEID before firmware sees the request, so a bad VA must fail here.
+        if self
+            .gpus
+            .facts(device.gpu_id)
+            .is_some_and(GpuFacts::uses_gsp_rm)
+        {
+            if params.len() < channel::SHARE_PARAMS {
+                return status::INVALID_ARGUMENT;
+            }
+            if let Err(st) = view.share_space(object.client, get(params, 0)) {
+                return st;
+            }
+            return self.child(object, Kind::BinaryApi);
+        }
         let result = classes.channels.share_alloc(
             &mut *self.engine,
             &view,
@@ -11348,7 +11428,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let is_gsp_only_class = matches!(
             object.class,
             0xa06c
-                | 0x9067
                 | 0x902d
                 | 0x9072
                 // NV2082_BINAPI_PRIVILEGED (`RS_FLAGS_ALLOC_RPC_TO_PHYS_RM`, like NV2081_BINAPI); the server's
@@ -12537,6 +12616,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && entry.handle == candidate.handle
                     && entry.state.depends_on(object.handle)
             })
+    }
+
+    fn keeps_internal_child(&self, child: &ObjectRef) -> bool {
+        // `kchangrpapiSetLegacyMode`'s shares: the group keeps them when the channel that made it legacy fails later
+        child.class == channel::CLASS_SHARE
+            && self
+                .classes
+                .channels
+                .share(child.client, child.handle)
+                .is_some()
     }
 
     fn nested_free(&self, object: &ObjectRef) -> Option<u32> {
@@ -14327,9 +14416,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         params: &mut [u8],
     ) -> NvStatus {
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
+            if method_id == ctrl_ext5::CMD_GPU_0188 {
+                return max_supported_page_size_control(params, 0);
+            }
             return super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED);
         };
         match method_id {
+            // `_nv057824rm` (`0x20800188`, u64): maximum GMMU page size exposed by the GPU.
+            ctrl_ext5::CMD_GPU_0188 => {
+                max_supported_page_size_control(params, gpu.max_supported_page_size())
+            }
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())
@@ -14690,6 +14786,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }
     }
+}
+
+#[inline(never)]
+fn max_supported_page_size_control(params: &mut [u8], value: u64) -> NvStatus {
+    if params.len() < 8 {
+        return NvStatus(0x3a);
+    }
+    crate::le::idx::put_u64(params, 0, value);
+    status::OK
 }
 
 #[inline(never)]

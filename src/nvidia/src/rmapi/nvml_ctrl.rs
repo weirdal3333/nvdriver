@@ -2695,12 +2695,27 @@ pub const TU102_QUADRO_RTX_6000_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 260_000,
 };
 
+/// GeForce GTX 1080 Ti (`GP102`, `10de:1b06`) fallback board envelope: min 125 W,
+/// default 250 W, max 300 W, observed via stock 580.178.04 `nvidia-smi -q -d POWER`
+/// (`Min Power Limit: 125.00 W`, `Default Power Limit: 250.00 W`,
+/// `Max Power Limit: 300.00 W`, EVGA GTX 1080 Ti VBIOS `86.02.39.00.90`,
+/// Power Policy v3.0 `tgpPolicyIdx = 2`) [O].
+/// Used only when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read);
+/// live hardware loads VBIOS limits via `read_prom_vbios_pwr_limits`, matching stock behavior.
+pub const GP102_GTX_1080_TI_PWR_LIMITS: PwrLimits = PwrLimits {
+    min_mw: 125_000,
+    default_mw: 250_000,
+    max_mw: 300_000,
+};
+
 /// Returns the fallback power policy envelope for `[arch, imp, rev]` and the PCI
 /// device/vendor word when VBIOS `PWR_POLICY` limits have not been loaded.
 pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimits {
     let dev = pci_device_id >> 16;
     if arch[0] == 0x130 && arch[1] == 0 && dev == 0x15f8 {
         GP100_PCIE_16GB_PWR_LIMITS
+    } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
+        GP102_GTX_1080_TI_PWR_LIMITS
     } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
@@ -4069,22 +4084,56 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     }
     // Stock order: rails, then devices, then policies; the first empty group ends the chain.
     let locate = (token_ptr, image0_end, expansion_delta);
-    let Some(rails) = Volt3xTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
+    let Some(rails) = PerfGroupTable::at_slot(&mut rd32, locate, RAIL_SLOT)? else {
         return Some(false);
     };
     if !rails.rails_built()? {
         return Some(false);
     }
-    let Some(devices) = Volt3xTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
+    let Some(devices) = PerfGroupTable::at_slot(&mut rd32, locate, DEVICE_SLOT)? else {
         return Some(false);
     };
     if !devices.devices_built(&mut rd32)? {
         return Some(false);
     }
-    let Some(policies) = Volt3xTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
+    let Some(policies) = PerfGroupTable::at_slot(&mut rd32, locate, POLICY_SLOT)? else {
         return Some(false);
     };
     policies.policies_built(&mut rd32)
+}
+
+/// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
+/// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
+///
+/// `_nv037435rm` populates the Fan Cooler Table pointer (`0x430`) only from a `BIT 'P'` v2 token
+/// wide enough to hold dword 22 (`size >= 0x5c`). `_nv027043rm` -> `_nv000199rm` -> `_nv013029rm`
+/// skips `type == 0` (`INVALID`) entries and constructs only types `1` (`ACTIVE`) and `2`
+/// (`ACTIVE_PWM`). When the cooler group stays empty, `_nv027043rm` returns `0x56`
+/// (`NV_ERR_NOT_SUPPORTED`) and `bFan2xEnabled` stays `0`, so `0x2080852e` returns an empty mask
+/// (`NV_OK`) and `0x2080852f` returns `NV_ERR_NOT_SUPPORTED`.
+///
+/// `Some(true)`: Fan Cooler Table is present with at least one entry of type `1` or `2`.
+/// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
+/// has type `1` or `2` (passive/headless boards).
+/// `None`: no `BIT 'P'` v2 token in PROM, or an unmodelled/truncated Fan Cooler Table.
+#[inline(never)]
+pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    const FAN_COOLER_SLOT: u32 = 22 * 4;
+    const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
+
+    let (token_ptr, token_size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if token_size < MIN_TOKEN_BYTES {
+        return Some(false);
+    }
+    let Some(coolers) = PerfGroupTable::at_slot(
+        &mut rd32,
+        (token_ptr, image0_end, expansion_delta),
+        FAN_COOLER_SLOT,
+    )?
+    else {
+        return Some(false);
+    };
+    coolers.fan_coolers_built(&mut rd32)
 }
 
 /// The data pointer and size of the first BIT `'P'` version 2 token whose data lies inside the
@@ -4120,10 +4169,10 @@ fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32
     None
 }
 
-/// The common header of the VBIOS VOLT 3.x rail, device and policy tables (stock reads it
-/// with the format at `DAT_05d6976f`: version, header size, entry size, entry count, byte 4).
+/// The common header of VBIOS `BIT 'P'` v2 group tables (VOLT 3.x rail/device/policy tables and
+/// Fan 2.x cooler table: version, header size, entry size, entry count, and optional byte 4).
 #[derive(Clone, Copy)]
-struct Volt3xTable {
+struct PerfGroupTable {
     ptr: u32,
     version: u8,
     header_size: u32,
@@ -4132,7 +4181,7 @@ struct Volt3xTable {
     byte4: u8,
 }
 
-impl Volt3xTable {
+impl PerfGroupTable {
     /// The table that BIT `'P'` dword `slot` points at. `Some(None)`: the pointer is 0 (stock's
     /// `0x56`, no table). `None`: the pointer or the header lies outside the PROM window.
     fn at_slot(
@@ -4149,7 +4198,7 @@ impl Volt3xTable {
     }
 
     fn read(rd32: &mut impl FnMut(u64) -> u32, ptr: u32) -> Option<Self> {
-        if ptr.checked_add(5)? > PROM_BYTES {
+        if ptr.checked_add(4)? > PROM_BYTES {
             return None;
         }
         let header_size = u32::from(prom_u8(rd32, ptr + 1));
@@ -4157,13 +4206,18 @@ impl Volt3xTable {
         if ptr.checked_add(header_size)? > PROM_BYTES {
             return None;
         }
+        let byte4 = if header_size >= 5 {
+            prom_u8(rd32, ptr + 4)
+        } else {
+            0
+        };
         Some(Self {
             ptr,
             version: prom_u8(rd32, ptr),
             header_size,
             entry_size: u32::from(prom_u8(rd32, ptr + 2)),
             count: u32::from(prom_u8(rd32, ptr + 3)),
-            byte4: prom_u8(rd32, ptr + 4),
+            byte4,
         })
     }
 
@@ -4230,6 +4284,17 @@ impl Volt3xTable {
             return None;
         }
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
+    }
+
+    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
+    /// or more (`0x40` otherwise; `> 0x19` still decodes the common 25-byte prefix and advances
+    /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
+    /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
+    fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
+        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x16 {
+            return None;
+        }
+        self.any_entry_type(rd32, |t| t == 1 || t == 2)
     }
 }
 
@@ -6342,6 +6407,115 @@ mod tests {
         }
     }
 
+    fn fan_cooler_prom(token_size: u16, table_raw_ptr: u32, table: &[u8]) -> [u8; 0x500] {
+        let mut prom = [0u8; 0x500];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 1;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        let size = token_size.to_le_bytes();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, size[0], size[1], 0x00, 0x02]);
+        if !table.is_empty() {
+            prom[0x200 + 22 * 4..0x204 + 22 * 4].copy_from_slice(&table_raw_ptr.to_le_bytes());
+            prom[table_raw_ptr as usize..table_raw_ptr as usize + table.len()]
+                .copy_from_slice(table);
+        }
+        prom
+    }
+
+    #[test]
+    fn fan_cooler_built_distinguishes_active_and_passive_pascal_tables() {
+        // Exact Tesla P4 (GP104 passive) Fan Cooler Table at BIT 'P' slot 0x58:
+        // ver=0x10, hsz=4, esz=0x1a (26), cnt=1, entry[0].type = 0 (INVALID).
+        let passive_p4: [u8; 30] = [
+            0x10, 0x04, 0x1a, 0x01, 0x00, 0x00, 0x14, 0x64, 0x3d, 0x02, 0x00, 0x10, 0x00, 0x00,
+            0x09, 0x78, 0x69, 0x00, 0x78, 0x05, 0xc0, 0x12, 0x85, 0x0b, 0x88, 0x13, 0x00, 0x64,
+            0x00, 0x00,
+        ];
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&fan_cooler_prom(
+                0x9c,
+                0x300,
+                &passive_p4
+            ))),
+            Some(false)
+        );
+
+        // Expansion-ROM shifted image check (matching PCIR image0=0x400 + UEFI delta=0x400).
+        extern crate std;
+        let mut exp_prom = std::vec![0u8; 0xa00];
+        let base = fan_cooler_prom(0x9c, 0x450, &[]);
+        exp_prom[..base.len()].copy_from_slice(&base);
+        exp_prom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        exp_prom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
+        exp_prom[0x100..0x104].copy_from_slice(b"PCIR");
+        exp_prom[0x110..0x112].copy_from_slice(&2u16.to_le_bytes()); // image0 = 0x400
+        exp_prom[0x400..0x402].copy_from_slice(&[0x55, 0xaa]);
+        exp_prom[0x418..0x41a].copy_from_slice(&0x20u16.to_le_bytes());
+        exp_prom[0x420..0x424].copy_from_slice(b"PCIR");
+        exp_prom[0x430..0x432].copy_from_slice(&2u16.to_le_bytes()); // delta = 0x400
+        exp_prom[0x434] = 0x03;
+        exp_prom[0x435] = 0x80;
+        exp_prom[0x200 + 22 * 4..0x204 + 22 * 4].copy_from_slice(&0x450u32.to_le_bytes());
+        exp_prom[0x850..0x850 + passive_p4.len()].copy_from_slice(&passive_p4);
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&exp_prom)),
+            Some(false)
+        );
+        exp_prom[0x854] = 2; // type = 2 (ACTIVE_PWM)
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&exp_prom)),
+            Some(true)
+        );
+
+        // Active (type=1) builds the cooler group.
+        let mut active_type1 = passive_p4;
+        active_type1[4] = 1;
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&fan_cooler_prom(
+                0x9c,
+                0x300,
+                &active_type1
+            ))),
+            Some(true)
+        );
+
+        // Short token (< 0x5c), zero slot pointer, cnt=0, or unbuilt type=3 -> Some(false).
+        let mut type3 = passive_p4;
+        type3[4] = 3;
+        for prom in [
+            fan_cooler_prom(0x58, 0x300, &active_type1),
+            fan_cooler_prom(0x9c, 0, &[]),
+            fan_cooler_prom(0x9c, 0x300, &[0x10, 0x04, 0x1a, 0x00]),
+            fan_cooler_prom(0x9c, 0x300, &type3),
+        ] {
+            assert_eq!(
+                read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
+                Some(false)
+            );
+        }
+
+        // Unmodelled version/header/entry sizes or missing BIT 'P' v2 -> None.
+        let mut bad_ver = active_type1;
+        bad_ver[0] = 0x20;
+        let mut bad_hsz = active_type1;
+        bad_hsz[1] = 3;
+        let mut bad_esz = active_type1;
+        bad_esz[2] = 0x15;
+        for prom in [
+            fan_cooler_prom(0x9c, 0x300, &bad_ver),
+            fan_cooler_prom(0x9c, 0x300, &bad_hsz),
+            fan_cooler_prom(0x9c, 0x300, &bad_esz),
+            [0u8; 0x500],
+        ] {
+            assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        }
+    }
+
     #[test]
     fn read_prom_vbios_volt_pwm_v50_parses_gm200_and_decodes_live_vid0() {
         // Exact MSI GTX 980 Ti GAMING 6G (GM200, VBIOS 84.00.36.00.07) Voltage Device Table 5.0
@@ -6925,5 +7099,131 @@ mod tests {
         // None fallback keeps GV100 table intact.
         assert_eq!(thermal_device_info_with_vbios(None, &mut out), status::OK);
         assert_eq!(get(&out, 0x004), 0xfa7f);
+    }
+
+    fn assert_pwr_arb_cases(facts: &mut crate::rmapi::gpu::GpuFacts, cases: &[(u32, bool, u32)]) {
+        let mut req = [0u8; 12];
+        for &(mw, ok, expected_slot) in cases {
+            put(&mut req, 4, mw);
+            let st = pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                facts.pwr_limits(),
+                &mut facts.power_limit_mw,
+                &mut req,
+            );
+            assert_eq!(
+                st,
+                if ok {
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            );
+            assert_eq!(facts.power_limit_mw, expected_slot);
+        }
+    }
+
+    #[test]
+    fn gp102_1080_ti_pwr_limits_fallback_and_vbios_precedence() {
+        use crate::rmapi::gpu::GpuFacts;
+
+        const GP102_ARCH: [u32; 3] = [0x130, 0x2, 0x1];
+        const GP102_1080TI_PCI: u32 = 0x1b06_10de;
+        const GP102_P40_PCI: u32 = 0x1b38_10de;
+        const DISTINCT_VBIOS_LIMITS: PwrLimits = PwrLimits {
+            min_mw: 130_000,
+            default_mw: 260_000,
+            max_mw: 320_000,
+        };
+
+        let fallback = pwr_limits_for_board(GP102_ARCH, GP102_1080TI_PCI);
+        assert_eq!(fallback, GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(
+            (fallback.min_mw, fallback.default_mw, fallback.max_mw),
+            (125_000, 250_000, 300_000)
+        );
+        // Other GP102 boards (e.g. Tesla P40) keep the generic fallback until observed.
+        assert_eq!(
+            pwr_limits_for_board(GP102_ARCH, GP102_P40_PCI),
+            pwr_limits_for_arch(GP102_ARCH)
+        );
+
+        // Before VBIOS limits are loaded, GpuFacts uses the 125..=300 W GTX 1080 Ti fallback
+        // (default 250 W) and arbitration preserves the current cap on rejected requests.
+        let mut facts = GpuFacts::new(0x1320_00a1, GP102_1080TI_PCI, 0, 0xa1);
+        assert_eq!(facts.pwr_limits(), GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(facts.power_limit_mw, 250_000);
+        assert_pwr_arb_cases(
+            &mut facts,
+            &[
+                (300_000, true, 300_000),
+                (301_000, false, 300_000),
+                (124_000, false, 300_000),
+                (125_000, true, 125_000),
+            ],
+        );
+
+        // Synthetic expansion-ROM-shifted Power Policy v3.0 parser fixture (unit test only,
+        // not captured VBIOS evidence) encoding a distinct SKU envelope (130 W / 260 W / 320 W)
+        // at tgpPolicyIdx = 2 so we verify both PROM parsing and VBIOS-over-fallback precedence.
+        let mut rom = [0u8; 0x3000];
+        rom[0..2].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x18..0x1a].copy_from_slice(&0x100u16.to_le_bytes());
+        rom[0x100..0x104].copy_from_slice(b"PCIR");
+        rom[0x110..0x112].copy_from_slice(&8u16.to_le_bytes()); // image0_end = 0x1000
+        rom[0x1000..0x1002].copy_from_slice(&[0x55, 0xaa]);
+        rom[0x1018..0x101a].copy_from_slice(&0x20u16.to_le_bytes());
+        rom[0x1020..0x1024].copy_from_slice(b"PCIR");
+        rom[0x1030..0x1032].copy_from_slice(&4u16.to_le_bytes()); // delta = 0x0800
+        rom[0x1034] = 0x03; // EFI
+        rom[0x1035] = 0x80; // last image
+
+        let bit = 0x200usize;
+        rom[bit..bit + 6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        rom[bit + 8] = 12;
+        rom[bit + 9] = 6;
+        rom[bit + 10] = 1;
+        let sum = rom[bit..bit + 11]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[bit + 11] = sum.wrapping_neg();
+        rom[bit + 12..bit + 18].copy_from_slice(&[b'P', 0x02, 0x40, 0x00, 0x00, 0x03]);
+        rom[0x32c..0x330].copy_from_slice(&0x1200u32.to_le_bytes()); // +0x0800 -> 0x1a00
+
+        let tbl = 0x1a00usize;
+        rom[tbl] = 0x30;
+        rom[tbl + 1] = 38;
+        rom[tbl + 2] = 46;
+        rom[tbl + 3] = 3;
+        rom[tbl + 0x0a] = 2; // tgpPolicyIdx = 2
+        let e2 = tbl + 38 + 2 * 46;
+        rom[e2] = 0x21; // TOTAL_GPU
+        rom[e2 + 2..e2 + 6].copy_from_slice(&DISTINCT_VBIOS_LIMITS.min_mw.to_le_bytes());
+        rom[e2 + 6..e2 + 10].copy_from_slice(&DISTINCT_VBIOS_LIMITS.default_mw.to_le_bytes());
+        rom[e2 + 10..e2 + 14].copy_from_slice(&DISTINCT_VBIOS_LIMITS.max_mw.to_le_bytes());
+
+        let parsed = read_prom_vbios_pwr_limits(prom_reader(&rom))
+            .expect("synthetic Power Policy v3.0 fixture should decode");
+        assert_eq!(parsed, DISTINCT_VBIOS_LIMITS);
+
+        // Loading VBIOS limits overrides the GP102 fallback through GpuFacts::pwr_limits()
+        // and arbitration follows the distinct 130..=320 W envelope rather than 125..=300 W.
+        facts.set_vbios_pwr_limits(parsed);
+        assert_eq!(facts.pwr_limits(), DISTINCT_VBIOS_LIMITS);
+        assert_eq!(facts.power_limit_mw, 260_000);
+        assert_pwr_arb_cases(
+            &mut facts,
+            &[
+                (130_000, true, 130_000),
+                (125_000, false, 130_000),
+                (321_000, false, 130_000),
+                (320_000, true, 320_000),
+            ],
+        );
+
+        // Clearing VBIOS limits while the cap is 320 W (above the 300 W fallback max)
+        // restores the 125..=300 W fallback envelope and resets the active cap to 250 W.
+        facts.clear_vbios_pwr_limits();
+        assert_eq!(facts.pwr_limits(), GP102_GTX_1080_TI_PWR_LIMITS);
+        assert_eq!(facts.power_limit_mw, 250_000);
     }
 }

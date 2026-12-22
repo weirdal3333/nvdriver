@@ -672,9 +672,9 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
-static unsigned int v100_internal_vram_mb = 512;
+static unsigned int v100_internal_vram_mb = 0;
 module_param(v100_internal_vram_mb, uint, 0444);
-MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 0 = auto FB-scaled 212 MiB + FB/512: 276 MiB on 32 GiB, 244 MiB on 16 GiB; explicit values clamped to 192..1024 and rounded up to an even MiB; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
@@ -691,6 +691,10 @@ size_t nv_rs_vram_limit_mb_map_copy(u8 *out, size_t cap)
         out[i] = (u8)vram_limit_mb_map[i];
     return n;
 }
+static unsigned int maxwell_devinit = 0;
+module_param(maxwell_devinit, uint, 0444);
+MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM200 cold start at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on the PMU if not posted, 3=also start the VBIOS PRE_OS app)");
+u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
 static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
@@ -1997,6 +2001,12 @@ void nv_rs_gpu_owner_set_aer_recovering(struct nv_rs_gpu_owner *owner, bool reco
     if (!owner)
         return;
     smp_store_release(&owner->aer_recovering, recovering);
+}
+void nv_rs_stage_mark(struct nv_rs_pci *pci, u32 stage, u32 detail)
+{
+    if (!pci)
+        return;
+    dev_alert(nv_rs_pci_device(pci), "MAXWELL-STAGE %u detail=%08x\n", stage, detail);
 }
 void nv_rs_bringup_note(struct nv_rs_pci *pci, u32 code, u32 value)
 {
