@@ -1859,6 +1859,7 @@ fn run_legacy_acr_hs_falcon(
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
     chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     falcon_base: u32,
+    #[cfg_attr(nv_rs_edu_guest, allow(unused_variables))] gm200_dev_key: usize,
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
@@ -1950,6 +1951,13 @@ fn run_legacy_acr_hs_falcon(
                 }
             }
         }
+    }
+
+    // `maxwell_devinit` mode 3 leaves PRE_OS on the PMU; reset it only after ACR records have
+    // unpacked and validated, right before the ACR upload path touches the Falcon.
+    #[cfg(not(nv_rs_edu_guest))]
+    if chip_id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        crate::maxwell_devinit::reset_pmu_before_acr(guard, gm200_dev_key)?;
     }
 
     // Wait for Falcon IMEM/DMEM scrubbing idle (`DMACTL` bits 2:1).
@@ -2534,6 +2542,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
+    // A GM200 that no firmware has started (a Tesla M40 passed through to a VM) has no memory yet:
+    // opt-in cold start before anything is sized (`maxwell_devinit` module parameter, off).
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm200_dev_key = if profile.id == ChipId::Gm200 {
+        crate::maxwell_devinit::device_key(lease.pci_identity()?)
+    } else {
+        0
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime && profile.id == ChipId::Gm200 {
+        unsafe extern "C" {
+            fn nv_rs_maxwell_devinit() -> u32;
+        }
+        crate::maxwell_devinit::run(&mut guard, gm200_dev_key, unsafe {
+            nv_rs_maxwell_devinit()
+        })?;
+    }
+
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
@@ -2717,11 +2743,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
+                        #[cfg(nv_rs_edu_guest)]
+                        let gm200_dev_key = 0usize;
                         if let Ok(mb0) = run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
                             profile.id,
                             plan.falcon_base,
+                            gm200_dev_key,
                         ) {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                         }
