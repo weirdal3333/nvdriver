@@ -31844,14 +31844,35 @@ mod tests {
         );
         assert!(unsafe { (*fixture.pool).engines[0].free_v1_128k.as_slice().contains(&pdb1) });
 
-        // Simulate `pdb1` being recycled as another owner's page table populated with a
-        // sentinel VRAM entry; a late `memory_free` must NOT walk or modify `pdb1`.
-        let pde_idx = mmu_v1::walk_va(gpu_va, 16).unwrap().pde_index;
-        let sentinel_addr = pdb1 + u64::from(pde_idx) * 8;
-        let sentinel_val = 0x0000_0010_2000_0007u64;
-        mock.with(|m| m.write64(sentinel_addr, sentinel_val));
+        // Simulate `pdb1` being recycled as another owner's page directory whose PDE points to a
+        // video-memory small page table; a late `memory_free` must NOT walk `pdb1`, touch the
+        // decoded child leaf slot, or issue a TLB flush for the recycled root.
+        let walk = mmu_v1::walk_va(gpu_va, 16).unwrap();
+        let sentinel_addr = pdb1 + u64::from(walk.pde_index) * 8;
+        let sentinel_val = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
+            aperture_small: mmu_v1::PdeAperture::VideoMemory,
+            addr_small: 0x1020_0000,
+            vol_small: false,
+            aperture_big: mmu_v1::PdeAperture::Invalid,
+            addr_big: 0,
+            vol_big: false,
+            size: mmu_v1::PdeSize::Full,
+        });
+        let dec = mmu_v1::decode_pde_multi(sentinel_val);
+        assert_eq!(dec.aperture_small, mmu_v1::PdeAperture::VideoMemory);
+        let child_leaf_addr = dec.addr_small + u64::from(walk.small_pte_index) * 8;
+        let sentinel_leaf_val = 0x0000_0020_0000_0001u64;
+        let tlb_before = mock.with(|m| {
+            m.write64(sentinel_addr, sentinel_val);
+            m.write64(child_leaf_addr, sentinel_leaf_val);
+            m.tlb_commands.len()
+        });
 
         unsafe { nv_rs_uvm_iface_memory_free(vas, gpu_va) };
-        assert_eq!(mock.with(|m| m.read64(sentinel_addr)), sentinel_val);
+        mock.with(|m| {
+            assert_eq!(m.read64(sentinel_addr), sentinel_val);
+            assert_eq!(m.read64(child_leaf_addr), sentinel_leaf_val);
+            assert_eq!(m.tlb_commands.len(), tlb_before);
+        });
     }
 }
