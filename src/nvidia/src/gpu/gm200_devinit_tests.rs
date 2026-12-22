@@ -797,9 +797,10 @@ fn maxwell_devinit_kernel_keeps_restore_retry_and_preos_handoff() {
     let adapter = include_str!("../../kernel/adapter_start.rs");
     let prep_fn = &adapter[adapter
         .find("fn prepare_legacy_acr_hs_image(")
-        .expect("ACR image preparation")..adapter
-        .find("fn run_legacy_acr_hs_falcon(")
-        .expect("ACR helper")];
+        .expect("ACR image preparation")
+        ..adapter
+            .find("fn run_legacy_acr_hs_falcon(")
+            .expect("ACR helper")];
     assert!(
         prep_fn.contains("hdr_len < 36"),
         "ACR image preparation must validate the header before Falcon startup"
