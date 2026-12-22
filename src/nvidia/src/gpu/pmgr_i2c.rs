@@ -251,6 +251,16 @@ pub const INA3221_REG_CRIT1: u8 = 0x07;
 pub const INA3221_REG_SUM: u8 = 0x0d;
 pub const INA3221_REG_SUMLIM: u8 = 0x0e;
 pub const INA3221_REG_MASK_ENABLE: u8 = 0x0f;
+pub const INA3221_MASK_CF1: u16 = 1 << 9;
+pub const INA3221_MASK_CF2: u16 = 1 << 8;
+pub const INA3221_MASK_CF3: u16 = 1 << 7;
+pub const INA3221_MASK_SF: u16 = 1 << 6;
+pub const INA3221_MASK_WF1: u16 = 1 << 5;
+pub const INA3221_MASK_WF2: u16 = 1 << 4;
+pub const INA3221_MASK_WF3: u16 = 1 << 3;
+pub const INA3221_MASK_PVF: u16 = 1 << 2;
+pub const INA3221_MASK_TCF: u16 = 1 << 1;
+pub const INA3221_MASK_CVRF: u16 = 1 << 0;
 pub const INA3221_MFG_ID_TI: u16 = 0x5449;
 pub const INA3221_DIE_ID_3221: u16 = 0x3220;
 
@@ -703,12 +713,112 @@ pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_
     ((bus_mv * current_ma) / 1_000) as u32
 }
 
+pub struct Ina3221Telemetry {
+    pub shunt_raw: [u16; 3],
+    pub bus_raw: [u16; 3],
+    pub ch_ma: [i32; 3],
+    pub ch_mv: [u32; 3],
+    pub ch_mw: [u32; 3],
+    pub total_mw: u32,
+    pub crit1_raw: u16,
+    pub sum_raw: u16,
+    pub sumlim_raw: u16,
+    pub mask_enable: u16,
+}
+
+pub const fn ina3221_shunt_ma_fxp8_8(shunt_raw: u16, shunt_fxp8_8: u32) -> i32 {
+    if shunt_fxp8_8 == 0 {
+        return 0;
+    }
+    let shunt_signed = ((shunt_raw as i16) >> 3) as i64;
+    let shunt_uv = shunt_signed * 40;
+    ((shunt_uv * 256) / (shunt_fxp8_8 as i64)) as i32
+}
+
+pub const fn ina3221_sum_ma_fxp8_8(sum_raw: u16, shunt_fxp8_8: u32) -> i32 {
+    if shunt_fxp8_8 == 0 {
+        return 0;
+    }
+    let sum_signed = ((sum_raw as i16) >> 1) as i64;
+    let sum_uv = sum_signed * 40;
+    ((sum_uv * 256) / (shunt_fxp8_8 as i64)) as i32
+}
+
+pub const fn ina3221_channel_mw_fxp8_8(shunt_raw: u16, bus_raw: u16, shunt_fxp8_8: u32) -> u32 {
+    if shunt_fxp8_8 == 0 {
+        return 0;
+    }
+    let shunt_signed = (shunt_raw as i16) >> 3;
+    if shunt_signed <= 0 {
+        return 0;
+    }
+    let shunt_uv = (shunt_signed as u64) * 40;
+    let bus_mv = ((bus_raw >> 3) as u64) * 8;
+    // I (mA) = V_shunt (uV) / (R_shunt_fxp8_8 / 256 mOhm) = (V_shunt * 256) / R_shunt_fxp8_8.
+    let current_ma = (shunt_uv * 256) / (shunt_fxp8_8 as u64);
+    ((bus_mv * current_ma) / 1_000) as u32
+}
+
+pub const fn decode_ina3221_telemetry(
+    raw: &[u16; 10],
+    shunts_fxp8_8: [u32; 3],
+) -> Ina3221Telemetry {
+    let shunt_raw = [raw[0], raw[2], raw[4]];
+    let bus_raw = [raw[1], raw[3], raw[5]];
+    let ch_ma = [
+        ina3221_shunt_ma_fxp8_8(shunt_raw[0], shunts_fxp8_8[0]),
+        ina3221_shunt_ma_fxp8_8(shunt_raw[1], shunts_fxp8_8[1]),
+        ina3221_shunt_ma_fxp8_8(shunt_raw[2], shunts_fxp8_8[2]),
+    ];
+    let ch_mv = [
+        ((bus_raw[0] >> 3) as u32) * 8,
+        ((bus_raw[1] >> 3) as u32) * 8,
+        ((bus_raw[2] >> 3) as u32) * 8,
+    ];
+    let ch_mw = [
+        ina3221_channel_mw_fxp8_8(shunt_raw[0], bus_raw[0], shunts_fxp8_8[0]),
+        ina3221_channel_mw_fxp8_8(shunt_raw[1], bus_raw[1], shunts_fxp8_8[1]),
+        ina3221_channel_mw_fxp8_8(shunt_raw[2], bus_raw[2], shunts_fxp8_8[2]),
+    ];
+    let total_mw = ch_mw[0].saturating_add(ch_mw[1]).saturating_add(ch_mw[2]);
+    Ina3221Telemetry {
+        shunt_raw,
+        bus_raw,
+        ch_ma,
+        ch_mv,
+        ch_mw,
+        total_mw,
+        crit1_raw: raw[6],
+        sum_raw: raw[7],
+        sumlim_raw: raw[8],
+        mask_enable: raw[9],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
     use super::*;
     use crate::gpu::test_mmio::MockBar0;
     use nv_rs_abi::NvStatus;
+
+    #[test]
+    fn ina3221_telemetry_decodes_m40_snapshot() {
+        let raw = [
+            0x0540, 0x2f78, 0x0100, 0x2fe8, 0x0158, 0x2ff0, 0x1f40, 0x00ee, 0x186a, 0x3007,
+        ];
+        let t = decode_ina3221_telemetry(&raw, [0x0500; 3]);
+        assert_eq!(t.ch_ma, [1344, 256, 344]);
+        assert_eq!(t.ch_mv, [12_152, 12_264, 12_272]);
+        assert_eq!(ina3221_shunt_ma_fxp8_8(t.crit1_raw, 0x0500), 8_000);
+        assert_eq!(ina3221_sum_ma_fxp8_8(t.sum_raw, 0x0500), 952);
+        assert_eq!(ina3221_sum_ma_fxp8_8(t.sumlim_raw, 0x0500), 25_000);
+        assert_eq!(t.mask_enable & (INA3221_MASK_CF1 | INA3221_MASK_SF), 0);
+        assert_eq!(
+            t.mask_enable & (INA3221_MASK_PVF | INA3221_MASK_TCF | INA3221_MASK_CVRF),
+            7
+        );
+    }
 
     #[test]
     fn port_register_offsets_match_580_178_04() {
