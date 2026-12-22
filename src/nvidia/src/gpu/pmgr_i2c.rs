@@ -246,6 +246,11 @@ pub const INA3221_REG_CH3_SHUNT: u8 = 0x05;
 pub const INA3221_REG_CH3_BUS: u8 = 0x06;
 pub const INA3221_REG_MFG_ID: u8 = 0xfe;
 pub const INA3221_REG_DIE_ID: u8 = 0xff;
+/// Read-only INA3221 telemetry/status registers used by the M40 PMU observer.
+pub const INA3221_REG_CRIT1: u8 = 0x07;
+pub const INA3221_REG_SUM: u8 = 0x0d;
+pub const INA3221_REG_SUMLIM: u8 = 0x0e;
+pub const INA3221_REG_MASK_ENABLE: u8 = 0x0f;
 pub const INA3221_MFG_ID_TI: u16 = 0x5449;
 pub const INA3221_DIE_ID_3221: u16 = 0x3220;
 
