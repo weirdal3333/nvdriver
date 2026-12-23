@@ -5986,7 +5986,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 lease,
                                 &mut gm200_pmu,
                                 governors,
-                                1_000,
+                                200, // nv_rs_runtime_park_wait() ticks at 5 Hz.
                             );
                         }
                     }
