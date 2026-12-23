@@ -181,6 +181,7 @@ impl VramOwner {
             if guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0 {
                 return Err(Error::Input);
             }
+            let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
             let mut io = RegisterIo {
                 guard: &mut guard,
                 last: None,
@@ -292,6 +293,7 @@ impl VramOwner {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), ServiceError<Error>> {
         let err = |e| ServiceError::Unavailable(e);
+        let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, bytes.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
         w.window
@@ -306,6 +308,7 @@ impl VramOwner {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), ServiceError<Error>> {
         let err = |e| ServiceError::Unavailable(e);
+        let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, source.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
         w.window
@@ -364,6 +367,7 @@ impl VramOwner {
         }
         let mut guard = unsafe { w.gpu.as_ref().ok_or(Error::State)?.lock_register_io() }
             .map_err(Error::Kernel)?;
+        let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
         if w.window.recovery_required()
             && guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0
         {
