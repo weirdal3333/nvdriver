@@ -211,7 +211,11 @@ impl RegisterIo for Gm200Io<'_> {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
+        // PMU scripts can be active when lost-device suspend revokes BAR0 access.
+        // Do not submit further PMU/MMIO writes after that revocation.
+        self.0
+            .write_unless_suspend_revoked(offset, value)
+            .map_err(|_| NvStatus(0xffff))
     }
 }
 
