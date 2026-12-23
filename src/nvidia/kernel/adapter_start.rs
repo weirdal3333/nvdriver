@@ -4975,7 +4975,7 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
             mode,
             vbios_limits.as_ref(),
             |us| {
-                nv_rs_os_busy_us(us);
+                unsafe { nv_rs_os_busy_us(us) };
             },
         ) {
             if saved.needs_restore() {
