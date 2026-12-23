@@ -32,6 +32,8 @@ unsafe extern "C" {
     fn nv_rs_bringup_level() -> u32;
     fn nv_rs_bringup_bar1() -> bool;
     fn nv_rs_runtime_engines() -> bool;
+    fn nv_rs_gm200_core_clock_mode() -> u32;
+    fn nv_rs_gm200_gpc_khz() -> u32;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
@@ -4895,6 +4897,177 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
+#[inline(never)]
+fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) {
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let mut ready_for_boost = true;
+    match g.try_load_retained_gm200_clocks() {
+        Err(()) => {
+            // Identity could not be read yet: preserve the snapshot and skip boosting.
+            ready_for_boost = false;
+        }
+        Ok(Some(mut pending)) => {
+            if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                &mut g,
+                &mut pending,
+                |us| {
+                    unsafe { nv_rs_os_busy_us(us) };
+                },
+            )
+            .is_ok()
+            {
+                g.clear_retained_gm200_clocks();
+            } else {
+                g.retain_gm200_clocks(pending);
+                ready_for_boost = false;
+            }
+        }
+        Ok(None) => {}
+    }
+    if ready_for_boost {
+        apply_gm200_clock_startup_policy(&mut g);
+    }
+}
+
+/// Read verified OneSrc memory-clock telemetry without extending a caller's stack frame.
+#[inline(never)]
+fn sample_gm200_mclk_override(lease: &GpuLease, gm200: bool) -> u32 {
+    if !gm200 {
+        return 0;
+    }
+    (unsafe { lease.lock_register_io() })
+        .ok()
+        .and_then(|mut g| {
+            nv_rs_core::gpu::gm200_clock_boost::verified_onesrc_mclk_khz(&mut g)
+        })
+        .unwrap_or(0)
+}
+
+/// Restore retained GM200 clocks during runtime retirement. The caller refreshes telemetry
+/// after this helper returns and releases its register lease.
+#[inline(never)]
+fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => {
+            if let Some(mut saved) = g.retained_gm200_clocks() {
+                if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                    &mut g,
+                    &mut saved,
+                    |us| {
+                        unsafe { nv_rs_os_busy_us(us) };
+                    },
+                )
+                .is_ok()
+                {
+                    g.clear_retained_gm200_clocks();
+                    None
+                } else {
+                    g.retain_gm200_clocks(saved);
+                    Some(-5)
+                }
+            } else {
+                None
+            }
+        }
+        Err(err) => Some(err),
+    }
+}
+
+/// Apply the explicitly configured GM200 clock policy after runtime activation.
+///
+/// Kept out of the large Pascal pre-GSP startup routine so VBIOS/clock-policy
+/// temporaries do not push that routine beyond the kernel Rust stack-frame budget.
+#[inline(never)]
+fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
+    // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
+    // mode 1 is divider-only; mode 2 uses VBIOS/voltage-checked GPCPLL.
+    // Mode 3 is the legacy direct REFMPLL/MCLK path and is never used on M40.
+    let clock_mode_raw = unsafe { nv_rs_gm200_core_clock_mode() };
+    let requested_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
+    let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
+        clock_mode_raw,
+        requested_gpc_khz,
+    );
+    let pci_device = g.pci_device_id();
+    let mode_enabled = match clock_mode {
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz,
+            },
+        ) => {
+            // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
+            // M40. Require an explicit target there; other GM200 devices retain
+            // the clock engine's documented VBIOS-clamped default.
+            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+                || requested_gpc_khz != 0
+        }
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk) => {
+            // The current clock engine refuses its direct CPU MCLK sequence on
+            // M40; it remains available for supported non-M40 GM200 boards.
+            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+        }
+        _ => false,
+    };
+    if !mode_enabled {
+        return;
+    }
+
+    let vbios_limits = if matches!(
+        clock_mode,
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
+    ) {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        let mut prom_fault = false;
+        let limits = nv_rs_core::gpu::gm200_clock_boost::read_prom_gpc_vbios_limits(
+            |offset| match g.read32(offset as u32) {
+                Ok(value) => value,
+                Err(_) => {
+                    prom_fault = true;
+                    u32::MAX
+                }
+            },
+        );
+        if prom_fault { None } else { limits }
+    } else {
+        None
+    };
+    let mode_has_required_limits = match clock_mode {
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
+            vbios_limits.is_some()
+        }
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
+        | Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk) => true,
+        _ => false,
+    };
+    if !mode_has_required_limits || !g.reserve_gm200_clock_recovery() {
+        return;
+    }
+
+    if let Some(mode) = clock_mode {
+        if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
+            g,
+            pci_device,
+            mode,
+            vbios_limits.as_ref(),
+            |us| {
+                unsafe { nv_rs_os_busy_us(us) };
+            },
+        ) {
+            if saved.needs_restore() {
+                g.retain_gm200_clocks(saved);
+            } else {
+                g.clear_retained_gm200_clocks();
+            }
+        } else {
+            g.clear_retained_gm200_clocks();
+        }
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -5466,6 +5639,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 return Err(act_err);
             }
+            if profile.id == ChipId::Gm200 {
+                restore_pending_and_apply_gm200_clock_policy(lease);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -5497,7 +5673,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            crate::rmapi_node::update_live_telemetry(
+                pci,
+                sample_gm200_mclk_override(lease, profile.id == ChipId::Gm200),
+                None,
+                init_power_mw,
+                None,
+            );
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
             let mut park_err: Option<i32> = None;
             loop {
@@ -5514,7 +5696,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 LegacyIna3221Poll::Unavailable { .. } => None,
                             }
                         });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        crate::rmapi_node::update_live_telemetry(
+                            pci,
+                            sample_gm200_mclk_override(lease, profile.id == ChipId::Gm200),
+                            None,
+                            hw_power_mw,
+                            None,
+                        );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -5528,7 +5716,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
-            let mut restore_err: Option<i32> = None;
+            let mut restore_err = if profile.id == ChipId::Gm200 {
+                let restore_err = restore_gm200_runtime_clocks(lease);
+                // Refresh clock telemetry only after the register guard is released.
+                crate::rmapi_node::update_live_telemetry(
+                    pci,
+                    sample_gm200_mclk_override(lease, true),
+                    None,
+                    None,
+                    None,
+                );
+                restore_err
+            } else {
+                None
+            };
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
                     Ok(mut g) => {

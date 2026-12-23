@@ -1189,13 +1189,17 @@ fn restore_onesrc_dividers(
         (SYS_ALT_DIV, true, orig_sys_div),
     ];
     let mut ok = true;
+    // A domain may advance to the next lower clock only after the current
+    // intermediate divider is both written and read back successfully. Otherwise
+    // a dropped 540 MHz write could let the 405 MHz pass jump directly from 810 MHz.
+    let mut blocked = [false; 4];
     for step_val in [ONESRC_DIV_540, ONESRC_DIV_405, ONESRC_DIV_324] {
         let step_low = step_val & ONESRC_SPPLL0_DIV_MASK;
         let mut need = [false; 4];
         let mut target = [0u32; 4];
         let mut any = false;
         for (idx, &(reg, active, orig)) in regs.iter().enumerate() {
-            if !active || step_low > (orig & ONESRC_SPPLL0_DIV_MASK) {
+            if !active || blocked[idx] || step_low > (orig & ONESRC_SPPLL0_DIV_MASK) {
                 continue;
             }
             match rd(io, reg) {
@@ -1211,15 +1215,21 @@ fn restore_onesrc_dividers(
             }
         }
         if any {
+            let mut failed = [false; 4];
             for (idx, &(reg, _, _)) in regs.iter().enumerate() {
-                if need[idx] {
-                    ok &= wr(io, reg, target[idx]);
+                if need[idx] && !wr(io, reg, target[idx]) {
+                    failed[idx] = true;
+                    ok = false;
                 }
             }
             for (idx, &(reg, _, _)) in regs.iter().enumerate() {
-                if need[idx] {
-                    ok &= rd(io, reg) == Some(target[idx]);
+                if need[idx] && rd(io, reg) != Some(target[idx]) {
+                    failed[idx] = true;
+                    ok = false;
                 }
+            }
+            for idx in 0..regs.len() {
+                blocked[idx] |= failed[idx];
             }
             delay_us(ONESRC_STEP_DELAY_US);
         }
@@ -1510,9 +1520,9 @@ fn restore_gpc_inactive_regs(
         && rd(io, GPC_DVFS1).is_some_and(|v| {
             (v & !GPC_DVFS1_DFS_CAL_DONE) == (orig_gpc_dvfs1 & !GPC_DVFS1_DFS_CAL_DONE)
         })
-        && wr(io, GPC_PLL, orig_gpc_pll)
-        && rd(io, GPC_PLL)
-            .is_some_and(|v| (v & PLL_ACTIVE_MASK) == (orig_gpc_pll & PLL_ACTIVE_MASK))
+        // The original register can contain meaningful inactive bits outside
+        // PLL_ACTIVE_MASK (for example 0x0001_0020). Verify the exact snapshot.
+        && wr_verify(io, GPC_PLL, orig_gpc_pll)
 }
 
 fn disable_and_restore_gpc_pll(
