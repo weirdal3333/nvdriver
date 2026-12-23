@@ -671,6 +671,10 @@ impl GpuLease {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         unsafe { (*self.raw.as_ptr()).pci.as_ptr() }
     }
+    /// PCI device ID captured at probe; used to apply architecture-specific clock policy.
+    pub(crate) fn pci_device_id(&self) -> u16 {
+        unsafe { (*self.raw.as_ptr()).device }
+    }
     pub(crate) fn matches_storage(&self, storage: *mut KernelGpu) -> bool {
         self.raw.as_ptr() == storage
     }
