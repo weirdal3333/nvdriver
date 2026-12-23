@@ -5898,8 +5898,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 return Err(act_err);
             }
+            let mut gm200_m40_governors: Option<Gm200M40RuntimeGovernors> = None;
             if profile.id == ChipId::Gm200 {
-                restore_pending_and_apply_gm200_clock_policy(lease);
+                if pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40 {
+                    let governors = Gm200M40RuntimeGovernors::from_module_params();
+                    if governors.any_enabled() {
+                        let core_auto = governors.core.is_enabled();
+                        if restore_pending_gm200_clocks(lease) {
+                            // Preserve ordinary static core-clock behavior when only the
+                            // memory governor is enabled. With core auto enabled, remain at
+                            // the verified boot clock until the first valid busy sample.
+                            if !core_auto {
+                                let _ = apply_gm200_clock_policy(lease);
+                            }
+                            gm200_m40_governors = Some(governors);
+                            unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, 0) };
+                        } else {
+                            unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, (-5i32) as u32) };
+                        }
+                    } else {
+                        let _ = restore_pending_gm200_clocks(lease);
+                        let _ = apply_gm200_clock_policy(lease);
+                    }
+                } else {
+                    // Keep non-M40 GM200 static clock handling unchanged.
+                    let _ = restore_pending_gm200_clocks(lease);
+                    let _ = apply_gm200_clock_policy(lease);
+                }
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
@@ -5962,6 +5987,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             hw_power_mw,
                             None,
                         );
+                        if let Some(governors) = gm200_m40_governors.as_mut() {
+                            gm200_m40_governor_tick(
+                                pci,
+                                lease,
+                                &mut gm200_pmu,
+                                governors,
+                                1_000,
+                            );
+                        }
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
