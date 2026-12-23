@@ -40,6 +40,20 @@ AREA_FIRMWARE = "area/firmware"
 AREA_LABELS = tuple(AREA_PREFIXES) + (AREA_FIRMWARE,)
 MANAGED = frozenset(SIZE_LABELS + AREA_LABELS)
 
+# Keep the fork's managed labels aligned with upstream. These are the
+# canonical styles currently used by nvdriver/nvdriver.
+LABEL_DEFINITIONS = {
+    "size/XS": ("0e8a16", "Automatic (tools/pr_labels.py)"),
+    "size/S": ("5aba2a", "Automatic (tools/pr_labels.py)"),
+    "size/M": ("fbca04", "Automatic (tools/pr_labels.py)"),
+    "size/L": ("f08a24", "Automatic (tools/pr_labels.py)"),
+    "size/XL": ("d93f0b", "Automatic (tools/pr_labels.py)"),
+    **{
+        name: ("1d76db", "Automatic (tools/pr_labels.py)")
+        for name in AREA_LABELS
+    },
+}
+
 
 def is_ignored(path: str) -> bool:
     return (
@@ -131,6 +145,30 @@ def repo_labels(repo: str) -> set[str]:
         ["api", "--paginate", f"repos/{repo}/labels", "--jq", ".[] | {name}"])}
 
 
+def ensure_repo_labels(repo: str, wanted: set[str], existing: set[str]) -> set[str]:
+    """Create missing managed labels with upstream-compatible metadata.
+
+    Only names from SIZE_LABELS / AREA_LABELS are accepted. If another run
+    creates a label concurrently, refresh the list and treat that as success.
+    """
+    for name in sorted(wanted - existing):
+        color, description = LABEL_DEFINITIONS[name]
+        try:
+            _gh([
+                "api", "--method", "POST", f"repos/{repo}/labels",
+                "-f", f"name={name}", "-f", f"color={color}",
+                "-f", f"description={description}",
+            ])
+        except subprocess.CalledProcessError:
+            refreshed = repo_labels(repo)
+            if name not in refreshed:
+                raise
+            # Only record the label this iteration was creating; do not import
+            # unrelated repository labels into the caller's managed-label set.
+        existing.add(name)
+    return existing
+
+
 def pr_for_sha(repo: str, sha: str) -> int | None:
     """Open PR whose head commit is `sha`, found through the API (the
     workflow_run payload lists no PR for a fork)."""
@@ -172,10 +210,18 @@ def main(argv: list[str] | None = None) -> int:
     for pr in prs:
         try:
             size, areas, lines = classify(fetch_files(a.repo, pr))
-            add, rem = plan(fetch_labels(a.repo, pr), {size} | areas)
-            absent = ({size} | areas) - existing
-            if absent:  # never remove the old label when its replacement cannot be added
-                raise MissingLabels("labels missing in repo: " + ", ".join(sorted(absent)))
+            wanted = {size} | areas
+            current = fetch_labels(a.repo, pr)
+            absent = wanted - existing
+            if absent and a.apply:
+                existing = ensure_repo_labels(a.repo, wanted, existing)
+            add, rem = plan(current, wanted)
+            if absent and not a.apply:
+                print(
+                    f"#{pr} lines={lines} {size} {sorted(areas)} "
+                    f"+{sorted(add)} -{sorted(rem)} !create={sorted(absent)}"
+                )
+                continue
             print(f"#{pr} lines={lines} {size} {sorted(areas)} +{sorted(add)} -{sorted(rem)}")
             if a.apply:
                 # add first: an interrupted run then leaves a PR with an extra
