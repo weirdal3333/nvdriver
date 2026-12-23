@@ -5507,17 +5507,29 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         clock_mode_raw,
                         requested_gpc_khz,
                     );
-                    let m40_mode_enabled = matches!(
-                        clock_mode,
+                    let pci_device = g.pci_device_id();
+                    let mode_enabled = match clock_mode {
+                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
                         Some(
-                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly
-                                | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
-                                    requested_gpc_khz: 1..=u32::MAX
-                                }
-                        )
-                    );
-                    // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
-                    // M40. Require an explicit target so mode 2 cannot silently select it.
+                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
+                                requested_gpc_khz,
+                            },
+                        ) => {
+                            // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
+                            // M40. Require an explicit target there; other GM200 devices retain
+                            // the clock engine's documented VBIOS-clamped default.
+                            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+                                || requested_gpc_khz != 0
+                        }
+                        Some(
+                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk,
+                        ) => {
+                            // The current clock engine refuses its direct CPU MCLK sequence on
+                            // M40; it remains available for supported non-M40 GM200 boards.
+                            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+                        }
+                        _ => false,
+                    };
                     let vbios_limits = if matches!(
                         clock_mode,
                         Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
@@ -5545,7 +5557,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         _ => false,
                     };
                     if ready_for_boost
-                        && m40_mode_enabled
+                        && mode_enabled
                         && mode_has_required_limits
                         && g.reserve_gm200_clock_recovery()
                     {
@@ -5553,7 +5565,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             if let Some(saved) =
                                 nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
                                     &mut g,
-                                    nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40,
+                                    pci_device,
                                     mode,
                                     vbios_limits.as_ref(),
                                     |us| {
