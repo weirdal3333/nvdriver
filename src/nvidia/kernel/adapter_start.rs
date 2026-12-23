@@ -4900,7 +4900,7 @@ fn poll_legacy_ina3221(
 /// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
 #[inline(never)]
 fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) {
-    let Ok(mut g) = lease.lock_register_io() else {
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
         return;
     };
     let mut ready_for_boost = true;
@@ -4938,8 +4938,7 @@ fn sample_gm200_mclk_override(lease: &GpuLease, gm200: bool) -> u32 {
     if !gm200 {
         return 0;
     }
-    lease
-        .lock_register_io()
+    (unsafe { lease.lock_register_io() })
         .ok()
         .and_then(|mut g| {
             nv_rs_core::gpu::gm200_clock_boost::verified_onesrc_mclk_khz(&mut g)
@@ -4951,7 +4950,7 @@ fn sample_gm200_mclk_override(lease: &GpuLease, gm200: bool) -> u32 {
 /// after this helper returns and releases its register lease.
 #[inline(never)]
 fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
-    match lease.lock_register_io() {
+    match unsafe { lease.lock_register_io() } {
         Ok(mut g) => {
             if let Some(mut saved) = g.retained_gm200_clocks() {
                 if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
@@ -5717,7 +5716,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
-            let restore_err = if profile.id == ChipId::Gm200 {
+            let mut restore_err = if profile.id == ChipId::Gm200 {
                 let restore_err = restore_gm200_runtime_clocks(lease);
                 // Refresh clock telemetry only after the register guard is released.
                 crate::rmapi_node::update_live_telemetry(
