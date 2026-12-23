@@ -36,7 +36,19 @@ fn gp106_complete_native_cpu_constructors_and_architecture() {
         )
         .unwrap();
         b.gpu.extend_from_slice(&b.arena);
-        assert_eq!(b.gpu, original, "case {case}");
+        let first_diff = b
+            .gpu
+            .iter()
+            .zip(original.iter())
+            .position(|(actual, expected)| actual != expected)
+            .unwrap_or_else(|| b.gpu.len().min(original.len()));
+        assert_eq!(
+            b.gpu,
+            original,
+            "case {case}: first difference at {first_diff:#x}; Rust={:?}, native={:?}",
+            b.gpu.get(first_diff..first_diff.saturating_add(16).min(b.gpu.len())),
+            original.get(first_diff..first_diff.saturating_add(16).min(original.len())),
+        );
     }
     let arch = crate::gpu::gpu_arch::Architecture::construct(
         NonZeroU64::new(BASE + 0x30000).unwrap(),

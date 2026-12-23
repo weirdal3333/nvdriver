@@ -868,19 +868,19 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #
 # Two kinds of loop are inventoried, and each has its own verifier.
 #
-# Inherited loops: a `for _ in 0..N` loop with one of INHERITED_READ_HINTS and one of
-# MMIO_POLL_HINTS. Discovery, the text they run on, and _has_verified_bus_loss_exit are
-# unchanged, so these rows cannot change status. That verifier is a heuristic: it accepts
-# any `if .. == u32::MAX .. { .. break|return .. }` in the body without checking which value
-# is compared, whether the check is reached, or which loop the exit leaves.
+# Inherited loops: a for _ in 0..N loop with one of INHERITED_READ_HINTS and one of
+# MMIO_POLL_HINTS. The legacy literal-sentinel heuristic is retained. A second certified
+# route recognizes is_pri_fault_word(value) only when value is bound by a read in the loop,
+# the helper implementation is verified below, and its if arm exits this loop directly.
 #
-# Checked-read loops: a `for _ in 0..N` loop that is not an inherited loop, calls
-# `pci_read32_checked` and has one of MMIO_POLL_HINTS. `pci_read32_checked`
-# (rmapi_engine.rs) returns Err for a removed device, an out-of-range offset or an unaligned
-# offset (kernel-open/nvidia/pci_adapter.c nv_rs_pci_access: -ENODEV / -ERANGE / -EINVAL).
-# A read from a GPU that has fallen off the bus still returns Ok(0xffff_ffff), so `?`
-# propagates Err but does not reject Ok(u32::MAX). These loops are certified only by the two
-# forms below; the inherited verifier never sees them. Anything else is reported MISSING.
+# Checked-read loops: a for _ in 0..N loop that is not an inherited loop, calls
+# pci_read32_checked and has one of MMIO_POLL_HINTS. pci_read32_checked (rmapi_engine.rs)
+# returns Err for a removed device, an out-of-range offset or an unaligned offset
+# (kernel-open/nvidia/pci_adapter.c nv_rs_pci_access: -ENODEV / -ERANGE / -EINVAL). A read
+# from a GPU that has fallen off the bus still returns Ok(0xffff_ffff), so ? propagates Err
+# but does not reject Ok(u32::MAX). These loops accept the literal-sentinel forms below,
+# plus a first-statement read followed by a verified is_pri_fault_word(value) guard. The
+# let-Ok/else form is accepted only when its error arm exits and its value is checked.
 #
 #     for _ in 0..N {                             for _ in 0..N {
 #         let v = self.pci_read32_checked(A)?;        match self.pci_read32_checked(A) {
@@ -889,6 +889,14 @@ def _pri_helper_guards_bus_loss(clean_file: str) -> bool:
 #         }                                           }
 #         ..                                          ..
 #     }                                           }
+#     let Ok(v) = self.pci_read32_checked(A) else { EXIT; };
+#     if is_pri_fault_word(v) { EXIT; }
+#
+# The shared helper is trusted only when its source in src/nvidia/src/gpu/bar0_poll.rs
+# includes both the u32::MAX bus-loss check and the 0xbad PRI error-family mask. The helper
+# call must test the value bound by the read; it must be the first condition and the if body
+# must exit directly. A disjunction after the helper is safe because a true helper result
+# still forces the exiting branch; conjunctions are not accepted.
 #
 # N is one Rust integer literal: decimal, 0x, 0o or 0b digits with `_`, and optionally an
 # integer type suffix (`10_000`, `10_000u32`, `0x2710`). A name or an expression is not.
@@ -925,8 +933,21 @@ _CHECKED_READ = rf"self\s*\.\s*pci_read32_checked\s*\(\s*{_NAME}(?:\s*\(\s*{_NAM
 _CHECKED_FREE_READ = rf"pci_read32_checked\s*\(\s*pci\s*,\s*{_NAME}\s*\)"
 _PLAIN_EXIT = rf"(?:break|return(?:\s+{_NAME}(?:\s*\(\s*{_NAME}\s*\))?)?)"
 _PRI_ERROR = r"(?:\(\s*(?P=v)\s*>>\s*20\s*\)|(?P=v)\s*>>\s*20)\s*{op}\s*0xbad"
+_CANONICAL_READ_LET = re.compile(
+    rf"\s*let\s+(?P<v>\w+)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?\s*;"
+)
+_CANONICAL_READ_LET_ELSE = re.compile(
+    rf"\s*let\s+Ok\s*\(\s*(?P<v>\w+)\s*\)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})"
+    rf"\s*else\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}\s*;"
+)
 _CANONICAL_LET = re.compile(
     rf"\s*let\s+(?P<v>\w+)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})\s*\?\s*;"
+    rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
+    rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
+)
+_CANONICAL_LET_ELSE_SENTINEL = re.compile(
+    rf"\s*let\s+Ok\s*\(\s*(?P<v>\w+)\s*\)\s*=\s*(?:{_CHECKED_READ}|{_CHECKED_FREE_READ})"
+    rf"\s*else\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}\s*;"
     rf"\s*if\s+(?P=v)\s*==\s*{_MAX_LITERAL}(?:\s*\|\|\s*{_PRI_ERROR.format(op='==')})?"
     rf"\s*\{{\s*{_PLAIN_EXIT}\s*(?:;\s*)?\}}"
 )
@@ -947,12 +968,71 @@ _INTEGER_LITERAL = (
 _LITERAL_BOUND_LOOP = re.compile(rf"for\s+_\s+in\s+0\.\.\s*{_INTEGER_LITERAL}\s*\{{")
 
 
-def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
-    """True when the loop body starts with one of the two certified forms above."""
+def _pri_word_helper_guards_bus_loss() -> bool:
+    """Verify the shared PRI-word helper rejects PCI bus loss and the PRI error family."""
+    path = ROOT / "src" / "nvidia" / "src" / "gpu" / "bar0_poll.rs"
+    try:
+        code = strip_rust_comments(path.read_text(), mask_literals=True)
+    except OSError:
+        return False
+    match = re.search(
+        r"\bpub\s+const\s+fn\s+is_pri_fault_word\s*\(\s*v\s*:\s*u32\s*\)\s*->\s*bool\s*\{",
+        code,
+    )
+    if not match:
+        return False
+    body = _extract_balanced_brace_body(code, match.end() - 1)
+    return bool(
+        body
+        and re.search(r"\bv\s*==\s*u32::MAX\b", body)
+        and re.search(r"\(\s*v\s*&\s*0xfff0_0000\s*\)\s*==\s*0xbad0_0000", body)
+    )
+
+
+def _has_pri_word_helper_exit_after_read(
+    loop_body: str, read_match: re.Match[str], helper_ok: bool
+) -> bool:
+    """Accept the shared helper only when its argument is bound by this loop's read."""
+    if not helper_ok:
+        return False
+    value_name = read_match.group("v")
+    tail = loop_body[read_match.end():]
+    # A snapshot assignment between the read and check is harmless; skip no control flow.
+    tail = re.sub(
+        rf"\s*[A-Za-z_]\w*\s*=\s*{re.escape(value_name)}\s*;",
+        "",
+        tail,
+        count=1,
+    )
+    condition = re.match(r"\s*if\s+(?P<cond>[^{}]*)\{", tail)
+    if not condition:
+        return False
+    helper = re.search(
+        rf"(?:nv_rs_core\s*::\s*gpu\s*::\s*bar0_poll\s*::\s*)?is_pri_fault_word\s*\(\s*{re.escape(value_name)}\s*\)",
+        condition.group("cond"),
+    )
+    cond = condition.group("cond")
+    if not helper or cond[:helper.start()].strip() or "&&" in cond[helper.end():]:
+        return False
+    body = _extract_balanced_brace_body(tail, condition.end() - 1)
+    if not body:
+        return False
+    direct_exit = strip_rust_comments(body, mask_literals=True)
+    return bool(re.search(rf"(?:^|;)\s*{_PLAIN_EXIT}\s*;?\s*$", direct_exit))
+
+
+def _has_canonical_checked_read_exit(
+    loop_header: str, loop_body: str, pri_word_helper_ok: bool = False
+) -> bool:
+    """True when the body starts with a certified sentinel or verified PRI-helper guard."""
     if not _LITERAL_BOUND_LOOP.fullmatch(loop_header):
         return False
-    if _CANONICAL_LET.match(loop_body):
+    if _CANONICAL_LET.match(loop_body) or _CANONICAL_LET_ELSE_SENTINEL.match(loop_body):
         return True
+    if pri_word_helper_ok:
+        read_match = _CANONICAL_READ_LET.match(loop_body) or _CANONICAL_READ_LET_ELSE.match(loop_body)
+        if read_match and _has_pri_word_helper_exit_after_read(loop_body, read_match, True):
+            return True
     head = _CANONICAL_MATCH_HEAD.match(loop_body)
     if not head:
         return False
@@ -962,10 +1042,10 @@ def _has_canonical_checked_read_exit(loop_header: str, loop_body: str) -> bool:
     )
 
 
-def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
-    """Verify the comment-stripped loop body checks an MMIO read against u32::MAX / 0xffff_ffff and exits."""
-    # 1. Explicit comparison against u32::MAX / 0xffff_ffff / 0xffffffff inside an `if`
-    #    whose consequent exits via `return` or `break` (not `unwrap_or(u32::MAX)` or comments).
+def _has_verified_bus_loss_exit(
+    loop_body: str, pri_helper_ok: bool, pri_word_helper_ok: bool = False
+) -> bool:
+    """Verify literal-sentinel, read_pri_register, and shared-helper exits."""
     cond_re = re.compile(
         r"\bif\b[^{]*?(?:==\s*(?:u32::MAX|0x[fF]{4}_?[fF]{4})\b|(?:u32::MAX|0x[fF]{4}_?[fF]{4})\s*==)[^{]*?\{"
     )
@@ -973,8 +1053,6 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
         then_body = _extract_balanced_brace_body(loop_body, m.end() - 1)
         if then_body and re.search(r"\b(?:return|break)\b", then_body):
             return True
-    # 2. Checked helper read_pri_register() that filters u32::MAX -> None, with
-    #    immediate early exit on None (`let Some(...) = ... else { return ... }` or `.ok_or(...)?`).
     if pri_helper_ok and "read_pri_register(" in loop_body:
         if re.search(
             r"read_pri_register\([^)]*\)\s*(?:\.\s*ok_or\([^)]*\)\s*\?|\?\s*;)",
@@ -986,6 +1064,16 @@ def _has_verified_bus_loss_exit(loop_body: str, pri_helper_ok: bool) -> bool:
             loop_body,
         ):
             return True
+    if pri_word_helper_ok:
+        clean = strip_rust_comments(loop_body, mask_literals=True, block_comment_gap=" ")
+        read_binding = re.compile(
+            r"\blet\s+(?:Ok\s*\(\s*)?(?P<v>[A-Za-z_]\w*)\s*\)?\s*=\s*"
+            r"(?:[A-Za-z_]\w*\s*\.\s*)?(?:read32|rd32|bar0_read)\s*\([^)]*\)"
+            r"(?:\s*else\s*\{[^}]*\})?\s*;"
+        )
+        for read_match in read_binding.finditer(clean):
+            if _has_pri_word_helper_exit_after_read(clean, read_match, True):
+                return True
     return False
 
 
@@ -1049,8 +1137,9 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
     clean_at: list[int] = []
     clean = strip_rust_comments(source, offsets=clean_at)
     pri_helper_ok = _pri_helper_guards_bus_loss(clean)
+    pri_word_helper_ok = _pri_word_helper_guards_bus_loss()
     inherited = [
-        (clean_at[start], clean_at[brace], _has_verified_bus_loss_exit(body, pri_helper_ok))
+        (clean_at[start], clean_at[brace], _has_verified_bus_loss_exit(body, pri_helper_ok, pri_word_helper_ok))
         for start, brace, _header, body in _poll_loops(clean)
         if any(r in body for r in INHERITED_READ_HINTS)
     ]
@@ -1066,7 +1155,7 @@ def scan_mmio_poll_loops(source: str) -> list[tuple[int, bool]]:
         if any(start <= end and begin <= brace for begin, end, _guarded in inherited):
             continue
         if _CHECKED_READ_CALL.search(body):
-            loops.append((start, _has_canonical_checked_read_exit(header, body)))
+            loops.append((start, _has_canonical_checked_read_exit(header, body, pri_word_helper_ok)))
     return [(source.count("\n", 0, at) + 1, guarded) for at, guarded in sorted(loops)]
 
 

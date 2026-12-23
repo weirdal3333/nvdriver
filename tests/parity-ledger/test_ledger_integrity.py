@@ -360,6 +360,22 @@ class MmioCheckedReadGuardTest(unittest.TestCase):
             Ok(v) if v != u32::MAX => {},
             _ => break,
         }"""),
+        ("checked_read_verified_pri_helper", True, True, """
+        let v = self.pci_read32_checked(REG)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) {
+            return Err(status::INVALID_STATE);
+        }"""),
+        ("checked_read_let_else_verified_pri_helper", True, True, """
+        let Ok(v) = self.pci_read32_checked(REG) else { break; };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) || v & 1 == 0 {
+            break;
+        }"""),
+        ("checked_read_let_else_literal_guard", True, True, """
+        let Ok(v) = self.pci_read32_checked(REG) else { break; };
+        if v == u32::MAX || (v >> 20) == 0xbad { break; }"""),
+        ("checked_read_helper_checks_wrong_value", False, False, """
+        let v = self.pci_read32_checked(REG)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(other) { break; }"""),
         # Exiting loops outside the certified forms: reported MISSING on purpose.
         ("match_with_error_arm", False, True, """
         match self.pci_read32_checked(REG) {
@@ -519,6 +535,28 @@ fn poll(&self, flag: bool, other: u32) -> Result<(), NvStatus> {
         ("rd32_if_max_break", True, True, """
         let v = self.rd32(REG);
         if v == u32::MAX { break; }"""),
+        ("rd32_verified_pri_helper", True, True, """
+        let v = self.rd32(REG);
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) { break; }"""),
+        ("rd32_pri_helper_wrong_value", False, False, """
+        let v = self.rd32(REG);
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(other) { break; }"""),
+        ("rd32_pri_helper_transformed_value", False, False, """
+        let v = self.rd32(REG) & 1;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) { break; }"""),
+        ("rd32_pri_helper_and_condition", False, False, """
+        let v = self.rd32(REG);
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && flag { break; }"""),
+        ("rd32_pri_helper_inner_loop_break", False, False, """
+        let v = self.rd32(REG);
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) { loop { break; } }"""),
+        ("read32_pri_helper_after_status_snapshot", True, True, """
+        let Ok(st) = regs.read32(REG) else { break; };
+        last_status = st;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(st) {
+            read_failed = true;
+            break;
+        }"""),
         ("rd32_without_a_check", False, False, """
         let v = self.rd32(REG);
         if v & 1 == 0 { break; }"""),
@@ -633,6 +671,25 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         for name, guarded, _exits, source in self.INHERITED_POLLS:
             with self.subTest(name):
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
+
+    def test_pri_word_helper_is_verified_from_its_implementation(self):
+        safe = """pub const fn is_pri_fault_word(v: u32) -> bool {
+            v == u32::MAX || (v & 0xfff0_0000) == 0xbad0_0000
+        }
+        """
+        weakened = """pub const fn is_pri_fault_word(v: u32) -> bool {
+            (v & 0xfff0_0000) == 0xbad0_0000
+        }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            helper = root / "src/nvidia/src/gpu/bar0_poll.rs"
+            helper.parent.mkdir(parents=True)
+            helper.write_text(safe)
+            with mock.patch.object(self.module, "ROOT", root):
+                self.assertTrue(self.module._pri_word_helper_guards_bus_loss())
+                helper.write_text(weakened)
+                self.assertFalse(self.module._pri_word_helper_guards_bus_loss())
 
     def test_loops_outside_the_inventory_stay_outside(self):
         for name, source in self.NOT_INVENTORIED.items():

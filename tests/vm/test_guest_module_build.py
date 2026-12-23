@@ -61,7 +61,7 @@ class GuestModuleBuildTests(unittest.TestCase):
     def test_external_target_uses_guest_kernel_header_probes(self):
         with tempfile.TemporaryDirectory() as work:
             scratch = Path(work)
-            _, script, kernel, _ = self._setup_checkout(scratch, with_src=False)
+            _, script, kernel, external_target = self._setup_checkout(scratch, with_src=False)
 
             # Run the actual staging commands and Makefile, skipping code generation.
             bin_dir = scratch / "bin"
@@ -87,6 +87,20 @@ class GuestModuleBuildTests(unittest.TestCase):
                     env[selector] = str(kernel)
                     result = subprocess.run(["sh", str(script)], env=env, capture_output=True, text=True)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            guest_out = external_target / "vm-module"
+            self.assertEqual(
+                (guest_out / "acpi_power_adapter.h").read_bytes(),
+                (ROOT / "kernel-open/nvidia/acpi_power_adapter.h").read_bytes(),
+            )
+            self.assertEqual(
+                (guest_out / "acpi_power_adapter_stub.c").read_bytes(),
+                (ROOT / "tests/vm/acpi_power_adapter_stub.c").read_bytes(),
+            )
+            self.assertIn(
+                "acpi_power_adapter_stub.o",
+                (guest_out / "Makefile").read_text(encoding="utf-8"),
+            )
 
     def test_kbuild_jobs_validation_and_forwarding(self):
         with tempfile.TemporaryDirectory() as work:

@@ -54,14 +54,6 @@ def main():
     output = Path('target/gp106-pf-cpu')
     output.mkdir(parents=True, exist_ok=True)
     generated = output / 'gp106_pf_metadata.rs'
-    generated.write_text(
-        '// Original005722/005825; GP106 arch13/impl6, physical PF runtime3.\n'
-        '#[rustfmt::skip]\nconst GP106_PF_METADATA: &[Store] = &[\n' + '\n'.join(lines) + '\n];\n')
-    tracked = Path('src/nvidia/src/gpu/gp106_pf_metadata.rs')
-    if args.write:
-        tracked.write_bytes(generated.read_bytes())
-    elif not tracked.is_file() or tracked.read_bytes() != generated.read_bytes():
-        sys.exit(f'{tracked} differs from {generated}; review the difference or regenerate with --write')
     state = {}
     def allocate(args):
         index = state['allocations']
@@ -73,6 +65,7 @@ def main():
         return result
     o.install(o.by_name['_nv052687rm'], allocate, replace=True)
     cases = []
+    subobject_regions = []
     for case in range(8):
         fill = 0xa5 if case < 4 else 0
         state.update(allocations=0, fail=[0, 1, 99, 99][case % 4], next=gpu + 0x10000)
@@ -83,9 +76,34 @@ def main():
         status = o.status(o.call('_nv003368rm', gpu, case, case * 17,
                                 gpu + 0x20000 if case & 2 else 0, gpu + 0x30000))
         image = normalize(o.cpu.mem_read(gpu, 0x6e70), gpu)
+        subobject_regions.append(bytes(image[0x308:0x880]))
         image += o.cpu.mem_read(gpu + 0x10000, 0xcc)
         (output / f'pf-{case}.bin').write_bytes(image)
         cases.append(dict(case=case, status=status, allocations=state['allocations']))
+    # The GP106 base constructor also invokes subobject constructors that populate the
+    # function-pointer slots in this fixed range. Keep these separate from the original
+    # 005722/005825 metadata and accept them as static only when all fixtures agree.
+    if any(region != subobject_regions[0] for region in subobject_regions[1:]):
+        raise SystemExit('GP106 PF subobject constructor region varies across CPU fixtures')
+    subobject_lines = []
+    for offset in range(0x308, 0x880, 8):
+        start = offset - 0x308
+        value = int.from_bytes(subobject_regions[0][start:start + 8], 'little')
+        if value:
+            subobject_lines.append(
+                f'Store{{offset:{offset},width:64,value:Value::Constant({value})}},'
+            )
+    generated.write_text(
+        '// Original005722/005825; GP106 arch13/impl6, physical PF runtime3.\n'
+        '#[rustfmt::skip]\nconst GP106_PF_METADATA: &[Store] = &[\n' + '\n'.join(lines) + '\n];\n'
+        '#[rustfmt::skip]\nconst GP106_PF_SUBOBJECT_METADATA: &[Store] = &[\n'
+        + '\n'.join(subobject_lines) + '\n];\n'
+    )
+    tracked = Path('src/nvidia/src/gpu/gp106_pf_metadata.rs')
+    if args.write:
+        tracked.write_bytes(generated.read_bytes())
+    elif not tracked.is_file() or tracked.read_bytes() != generated.read_bytes():
+        sys.exit(f'{tracked} differs from {generated}; review the difference or regenerate with --write')
     # Full root GpuArch construction, using the actual GP106 factors.
     output_pointer = gpu + 0x38000
     state.update(allocations=0, fail=99, next=gpu + 0x30000)

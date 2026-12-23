@@ -1,5 +1,45 @@
 # nvdriver
 
+## Tesla M40 fork: Qwen4-35B on a 2015 GPU
+
+This fork runs **Qwen4-35B-A3B with all its weights on one Tesla M40 24 GB** and the KV cache in system RAM, using custom Maxwell (`sm_52`) CUDA kernels and an open-source Rust driver (`nvidia_rs.ko`) rebased on upstream `nvdriver`.
+
+**Verified results on the Tesla M40 24 GB with `nvidia_rs`:**
+
+| Workload | Driver & engine | Result |
+|---|---|---:|
+| Five-text decode (`d=3`, 48K draft head) | `nvidia_rs` (`3676 MHz`, `NAPLL=3 N=44`, `hub=11`, `VID=86`) + **v22 (Wave 12)** | **104.08 tok/s** (`103.48` W12 `cmb_nocont`, 5/5 exact) |
+| 15,024-token prefill (`P15K`, `q8_0`) | `nvidia_rs` (`3676 MHz`, `VID=80` stock P0) + **v22 (Wave 12)** | **703.62 tok/s** (`21.35 s`) |
+| 62,113-token prefill (`P64K`, `q8_0`) | `nvidia_rs` (`3676 MHz`, `VID=80` stock P0) + **v22 (Wave 12)** | **699.16 tok/s** (peak `746.22 @ 16.4K`, 3/3 recall pass) |
+| 8,290-token / 15,024-token parity vs NVIDIA 580 (`1113.75 / 3505 MHz`, v21, 60/60 runs) | `nvidia_rs` vs NVIDIA 580 | **25.9 s / 47.3 s** vs `26.3 s / 48.2 s` |
+
+### The Qwen4 engine (v22 / Wave 12)
+
+- **[Engine: build, run and benchmark](contrib/m40-llm/README.md)**, a clean patch (`llama.cpp-m40-v22.patch`) for `llama.cpp` that also works on NVIDIA's own driver
+- **[Verified env & driver flags](contrib/m40-llm/ENV_VERIFIED.txt)**
+- **[The CUDA kernels, as readable source](contrib/m40-llm/src/README.md)** (27 new Maxwell files + 50 modified files)
+
+| Kernel | What it does |
+|---|---|
+| [`mx_mmv.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_mmv.cuh) | Main matrix kernels: each weight is decoded once and used for every drafted token |
+| [`mx_moe.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_moe.cu) | All experts of a prompt batch in one launch |
+| [`mx_rp.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/mx_rp.cu) | Small matrix products on weights laid out for the hardware |
+| [`fattn.cu`](contrib/m40-llm/src/ggml/src/ggml-cuda/fattn.cu) | Sparse attention with the KV cache in system RAM, for the 1M-token setting |
+| [`gdn_pre.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_pre.cuh), [`gdn_post.cuh`](contrib/m40-llm/src/ggml/src/ggml-cuda/gdn_post.cuh) | Recurrent layers: 15 launches become 2 |
+
+### The driver
+
+- **[Status, load settings and known problems](docs/m40/README.md)**
+- **[All benchmarks, with raw logs](docs/m40/BENCHMARKS.md)**
+- **[What was broken and how it was fixed](docs/m40/FINDINGS.md)**: memory training, the half-speed alarm, page tables, clock gating
+
+Experimental: one card, one machine. Built on work by [nvdriver](https://github.com/nvdriver/nvdriver), `sithglan`, `Tom-Neverwinter`,
+`h4rm0n1c` and [`feveromo`](https://github.com/feveromo/qwen4-3090); [full credits](docs/m40/README.md#credits).
+
+---
+
+**Everything below is the upstream nvdriver README.**
+
 <img width="2172" height="724" alt="image" src="https://github.com/user-attachments/assets/a8c2c70c-a365-4ad2-a738-7e89e749555e" />
 
 > **Platform:** This is the **Linux** driver repository. For Windows, see **[`nvdriver/nvdriver-windows`](https://github.com/nvdriver/nvdriver-windows)**.

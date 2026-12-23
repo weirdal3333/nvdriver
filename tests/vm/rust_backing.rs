@@ -1,6 +1,21 @@
 //! Guest-only actual Linux DMA + Rust MMU construction test. No GPU root install.
 #![no_std]
 #![allow(dead_code)]
+
+// The EDU guest compiles the stub in rmapi_node, not the live RM engine.
+// Keep its return-only outcome ABI available without linking the full engine.
+mod rmapi_engine {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum UvmVasFreeOutcome {
+        Freed,
+        NotApplicable,
+        Deferred,
+        EnqueueFailed,
+    }
+}
+
+#[path = "../../src/nvidia/kernel/gm200_pmu_script.rs"]
+mod gm200_pmu_script;
 #[path = "../../src/nvidia/kernel/acr_bringup.rs"]
 mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]

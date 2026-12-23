@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master]
+    branches: [master, feature/m40-memclk-governor]
   workflow_dispatch:
 
 permissions:

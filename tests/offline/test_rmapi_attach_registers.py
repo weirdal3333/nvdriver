@@ -23,6 +23,13 @@ FIXTURE = r"""
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define U32_MAX UINT32_MAX
+/* Preserve printk argument use without emitting host-fixture diagnostics. */
+static inline void fixture_pr_info(const char *format, ...)
+{
+    (void)format;
+}
+#define pr_info(...) fixture_pr_info(__VA_ARGS__)
+#define pr_info_once(...) fixture_pr_info(__VA_ARGS__)
 #define NV_RS_RMAPI_ATTACH_REGISTERS %(capacity)s
 
 /* node::ATTACH_REGISTERS has 42 entries; temperature is 29 and VGX fuse is 41. */

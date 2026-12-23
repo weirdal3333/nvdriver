@@ -138,7 +138,7 @@ pub fn construct<B: Io>(
     profile: Profile,
     identity: &Identity,
 ) -> Result<Outcome, NvStatus> {
-    let metadata = match profile {
+    let (metadata, subobject_metadata): (&[Store], &[Store]) = match profile {
         Profile {
             architecture: 0x14,
             implementation: 0,
@@ -146,7 +146,7 @@ pub fn construct<B: Io>(
             tegra_type: 0,
             runtime: RuntimeVariant::PfMonolithic,
             display_ip_version: 0,
-        } => GV100_PF_METADATA,
+        } => (GV100_PF_METADATA, &[]),
         Profile {
             architecture: 0x13,
             implementation: 6,
@@ -154,7 +154,7 @@ pub fn construct<B: Io>(
             tegra_type: 0,
             runtime: RuntimeVariant::PfMonolithic,
             display_ip_version: 0,
-        } => GP106_PF_METADATA,
+        } => (GP106_PF_METADATA, GP106_PF_SUBOBJECT_METADATA),
         _ => return Err(NvStatus::NOT_SUPPORTED),
     };
     base.get()
@@ -163,7 +163,7 @@ pub fn construct<B: Io>(
     io.zero_gpu()?;
     // Original006647 zeroedroot/flags0 form. Rust retains the parent owner;
     // no native intrusive parent link or original C++ object is required.
-    for entry in metadata {
+    for entry in metadata.iter().chain(subobject_metadata.iter()) {
         let value = match entry.value {
             Value::Constant(value) => value,
             Value::Gpu(offset) => base.get().checked_add(offset).ok_or(NvStatus(0x40))?,
