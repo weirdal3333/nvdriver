@@ -6060,12 +6060,69 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
+            // Restore the M40 PMU memory clock before stopping the PMU session or
+            // attempting ACR unload. A sent script with an uncertain GATE state must
+            // quarantine ACR teardown; never reset a Falcon that may still own DRAM.
+            let mut gm200_memclk_restore_failed = false;
+            if profile.id == ChipId::Gm200 {
+                if let Some(governors) = gm200_m40_governors.as_mut() {
+                    if governors.mem_gate_uncertain {
+                        gm200_memclk_restore_failed = true;
+                    } else if let Some(_active_target) = governors.mem_active {
+                        if park_err.is_none() && restore_err.is_none() {
+                            match gm200_m40_run_memclk(
+                                lease,
+                                &mut gm200_pmu,
+                                false,
+                                nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget::Off,
+                            ) {
+                                Ok(()) => {
+                                    governors.mem_active = None;
+                                    governors.mem_restore_failed = false;
+                                    unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
+                                }
+                                Err(err) => {
+                                    gm200_memclk_restore_failed = true;
+                                    governors.mem_restore_failed = true;
+                                    if matches!(
+                                        err,
+                                        crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
+                                    ) {
+                                        governors.mem_gate_uncertain = true;
+                                    }
+                                    unsafe {
+                                        nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err));
+                                    }
+                                }
+                            }
+                        } else {
+                            gm200_memclk_restore_failed = true;
+                            governors.mem_restore_failed = true;
+                            unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, (-16i32) as u32) };
+                        }
+                    }
+                }
+                // Disallow any further MCLK PMU submissions before runtime deactivation
+                // and possible ACR reset, including after an uncertain governor transition.
+                gm200_pmu.mark_stopped();
+                if gm200_memclk_restore_failed {
+                    gm200_set_acr_recovery_pending(pci);
+                    if restore_err.is_none() {
+                        restore_err = Some(-5);
+                    }
+                }
+            }
+
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Unlock GM200 WPR1 on teardown via ACR unload ONLY once runtime engine retirement is
             // confirmed; resetting PMU while runlists/channels remain unretired is unsafe.
             let mut unload_err: Option<i32> = None;
             if gm200_wpr1_locked {
-                if let Err(ret_err) = retired {
+                if gm200_memclk_restore_failed {
+                    gm200_set_acr_recovery_pending(pci);
+                    nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, (-16i32) as u32);
+                    unload_err = Some(-16);
+                } else if let Err(ret_err) = retired {
                     gm200_set_acr_recovery_pending(pci);
                     nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, ret_err as u32);
                 } else {
