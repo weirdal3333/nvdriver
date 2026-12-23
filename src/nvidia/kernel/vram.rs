@@ -297,9 +297,13 @@ impl VramOwner {
         let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, bytes.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
-        w.window
-            .read(&mut io, mapping.range.start, bytes)
-            .map_err(|e| err(io.last.map(Error::Kernel).unwrap_or(Error::Window(e))))
+        let result = w.window.read(&mut io, mapping.range.start, bytes);
+        let last = io.last;
+        drop(io);
+        if result.is_err() && w.window.recovery_required() {
+            crate::gpu::pramin_set_dirty(guard.pci_token(), true);
+        }
+        result.map_err(|e| err(last.map(Error::Kernel).unwrap_or(Error::Window(e))))
     }
     /// Copy using an existing exact same-GPU operation guard. No lock is taken.
     pub fn copy_with_operation(
@@ -312,9 +316,13 @@ impl VramOwner {
         let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, source.len(), guard)?;
         let mut io = RegisterIo { guard, last: None };
-        w.window
-            .write(&mut io, mapping.range.start, source)
-            .map_err(|e| err(io.last.map(Error::Kernel).unwrap_or(Error::Window(e))))
+        let result = w.window.write(&mut io, mapping.range.start, source);
+        let last = io.last;
+        drop(io);
+        if result.is_err() && w.window.recovery_required() {
+            crate::gpu::pramin_set_dirty(guard.pci_token(), true);
+        }
+        result.map_err(|e| err(last.map(Error::Kernel).unwrap_or(Error::Window(e))))
     }
     pub fn pin_for_gpu(&mut self, descriptor: &Descriptor) -> Result<GpuPin, Error> {
         let w = self.work_mut()?;
@@ -363,27 +371,57 @@ impl VramOwner {
     /// Retry selector/window restoration only; it never releases physical ranges.
     pub fn recover(&mut self) -> Result<(), Error> {
         let w = self.work_mut()?;
-        if !w.probe.recovery_required() && !w.window.recovery_required() {
-            return Ok(());
-        }
         let mut guard = unsafe { w.gpu.as_ref().ok_or(Error::State)?.lock_register_io() }
             .map_err(Error::Kernel)?;
-        let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
-        if w.window.recovery_required()
-            && guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0
-        {
-            return Err(Error::Input);
+        let pci = guard.pci_token();
+        let window_target = w.window.recovery_window();
+        let window_dirty = crate::gpu::pramin_is_dirty(pci);
+        if let Some(target) = window_target.or_else(|| window_dirty.then_some(0)) {
+            let mut io = RegisterIo {
+                guard: &mut guard,
+                last: None,
+            };
+            let ok = crate::gpu::pramin_recover_window(
+                pci,
+                &mut io,
+                target,
+                |io, win| {
+                    if window_target.is_some() {
+                        w.window.recover(io).is_ok()
+                    } else {
+                        io.write32(0x1700, win).is_ok()
+                    }
+                },
+                |io| {
+                    io.read32(0x1700)
+                        .ok()
+                        .filter(|raw| {
+                            !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*raw)
+                                && (*raw & 0x0300_0000) == 0
+                        })
+                        .map(|raw| raw & 0x00ff_ffff)
+                },
+            );
+            let last = io.last;
+            drop(io);
+            if !ok {
+                return Err(last.map(Error::Kernel).unwrap_or(Error::Kernel(-5)));
+            }
+            if window_target.is_none() {
+                w.window.observe_window(target).map_err(Error::Window)?;
+            }
         }
-        let mut io = RegisterIo {
-            guard: &mut guard,
-            last: None,
-        };
-        w.probe
-            .recover(&mut io)
-            .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Memory(e)))?;
-        w.window
-            .recover(&mut io)
-            .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Window(e)))
+        if w.probe.recovery_required() {
+            let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
+            let mut io = RegisterIo {
+                guard: &mut guard,
+                last: None,
+            };
+            w.probe
+                .recover(&mut io)
+                .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Memory(e)))?;
+        }
+        Ok(())
     }
     /// # Safety
     /// Actual complete GPU/firmware/IRQ/worker quiescence and PCI shutdown are
