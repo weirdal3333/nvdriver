@@ -7466,7 +7466,14 @@ fn gm200_memclk_governor_poll(
 fn gm200_coreclk_governor_poll(ctx: &mut Gm200ParkCtx<'_>) {
     use nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkAction;
 
-    if !ctx.coreclk.is_enabled() || ctx.gpu_io_lost || ctx.gate_uncertain {
+    // The software power cap owns the GPC source mux while it is active.
+    // Do not let the activity governor restore/change that mux behind its saved
+    // snapshot; resume automatic clock transitions only after the cap releases.
+    if !ctx.coreclk.is_enabled()
+        || ctx.cap_state.capped
+        || ctx.gpu_io_lost
+        || ctx.gate_uncertain
+    {
         return;
     }
     if unsafe { nv_rs_pci_is_removed(ctx.pci) || nv_rs_pci_is_hang_quarantined(ctx.pci) } {
