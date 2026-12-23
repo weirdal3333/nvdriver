@@ -996,7 +996,13 @@ fn bar2_diag_verify(
             if reset.is_err() {
                 crate::gpu::pramin_set_dirty(pci, true);
             }
-            reset.and_then(|()| bar2_setup::verify(io, window, plan))
+            let result = reset.and_then(|()| bar2_setup::verify(io, window, plan));
+            if result.is_err() {
+                // The diagnostic touches the live PRAMIN window directly; an
+                // early exit may bypass its normal selector restoration.
+                crate::gpu::pramin_set_dirty(pci, true);
+            }
+            result
         },
         Err(_) => Err(bar2_setup::Error::Register(nv_rs_abi::NvStatus::INVALID_LOCK_STATE)),
     };
@@ -1028,7 +1034,9 @@ fn bar2_setup_run(
     note(NOTE_BAR2_STAGE, 0x0001_0000 | u32::from(outcome.is_err()));
     if outcome.is_ok() {
         outcome = bar2_setup::setup_gpu_va_space(io, window, plan);
-        if outcome.is_err() && window.recovery_required() {
+        if outcome.is_err() {
+            // setup_gpu_va_space also has set_base paths that can fail after
+            // partially changing 0x1700 without creating a Window restore token.
             crate::gpu::pramin_set_dirty(pci, true);
         }
         note(NOTE_BAR2_STAGE, 0x0002_0000 | u32::from(outcome.is_err()));
