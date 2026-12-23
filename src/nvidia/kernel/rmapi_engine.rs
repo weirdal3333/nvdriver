@@ -1908,6 +1908,9 @@ const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
 const NOTE_INTERNAL_WINDOW_USED_KIB: u32 = 0x4957_0002;
 const NOTE_PT_QUIESCENCE_UNCONFIRMED: u32 = 0x5054_0001;
+/// Bitmask companion to NOTE_PT_QUIESCENCE_UNCONFIRMED. Bits identify retained
+/// retirement state; the existing note remains the count of outstanding items.
+const NOTE_PT_QUIESCENCE_MASK: u32 = 0x5054_0002;
 const NOTE_BAR1_DYNAMIC: u32 = 0x4231_0021;
 
 const USERMODE_DOORBELL_REG: u64 = 0x81_0090;
@@ -13165,8 +13168,108 @@ impl LiveEngine {
                         .saturating_add(usize::from(!irq_clean))
                         .saturating_add(usize::from(!pbdma_clean))
                         .saturating_add(usize::from(!sysmem_flush_clean)) as u32;
+                // Diagnostic-only detail for the aggregate pending count above.
+                // Bit 0 runlist, 1 GR idle, 2 BAR1 PDEs, 3 BAR2 method buffers,
+                // 4 IRQ, 5 PBDMA, 6 sysmem flush, 7 USERD BAR1, 8 aggregate PT,
+                // 9 golden scratch, 10 promote rollback, 11 GR0 scheduler,
+                // 12 non-GR scheduler, 13 zcull rollback, 14 unresolved PT detach,
+                // 15 prepared map link, 16 prepared v1 map link, 17 abandoned v1 link,
+                // 18 pending unmap invalidation, 19 failed PTE restore/overflow,
+                // 20 PD migration, 21 external PD root, 22/23 v1 reclaim (128K/8K),
+                // 24 v1 PT publish, 25 uncertain v1 detach, 26 quarantined video context,
+                // 27 explicit pending-unmap roots / invalidation overflow.
+                // This note does not change any cleanup decision or release quarantined state.
+                let mut pending_mask = 0u32;
+                if !runlist_clean {
+                    pending_mask |= 1 << 0;
+                }
+                if !gr_idle_clean {
+                    pending_mask |= 1 << 1;
+                }
+                if !gv100_bar1_clean {
+                    pending_mask |= 1 << 2;
+                }
+                if !bar2_method_bufs_clean {
+                    pending_mask |= 1 << 3;
+                }
+                if !irq_clean {
+                    pending_mask |= 1 << 4;
+                }
+                if !pbdma_clean {
+                    pending_mask |= 1 << 5;
+                }
+                if !sysmem_flush_clean {
+                    pending_mask |= 1 << 6;
+                }
+                if !bar1_clean {
+                    pending_mask |= 1 << 7;
+                }
+                if !pt_clean {
+                    pending_mask |= 1 << 8;
+                }
+                if self.golden_scratch_unretired {
+                    pending_mask |= 1 << 9;
+                }
+                if !self.pending_promote_rollbacks.is_empty() {
+                    pending_mask |= 1 << 10;
+                }
+                if self.pending_gr0_sched_restore.is_some() {
+                    pending_mask |= 1 << 11;
+                }
+                if self.pending_non_gr_sched_restore_mask != 0 {
+                    pending_mask |= 1 << 12;
+                }
+                if self.pending_zcull_rollback.is_some() {
+                    pending_mask |= 1 << 13;
+                }
+                if !self.unresolved_pt_detaches.is_empty() {
+                    pending_mask |= 1 << 14;
+                }
+                if !self.prepared_map_links.is_empty() {
+                    pending_mask |= 1 << 15;
+                }
+                if !self.prepared_map_v1_links.is_empty() {
+                    pending_mask |= 1 << 16;
+                }
+                if !self.abandoned_v1_map_links.is_empty() {
+                    pending_mask |= 1 << 17;
+                }
+                if self.pending_unmap_invalidation {
+                    pending_mask |= 1 << 18;
+                }
+                if !self.failed_pte_restores.is_empty() || self.failed_pte_restores_overflow {
+                    pending_mask |= 1 << 19;
+                }
+                if !self.unresolved_pd_migrations.is_empty() {
+                    pending_mask |= 1 << 20;
+                }
+                if !self.external_pd_roots.is_empty() {
+                    pending_mask |= 1 << 21;
+                }
+                if !self.pending_v1_reclaim_128k.is_empty() {
+                    pending_mask |= 1 << 22;
+                }
+                if !self.pending_v1_reclaim_8k.is_empty() {
+                    pending_mask |= 1 << 23;
+                }
+                if !self.pending_v1_pt_publishes.is_empty() {
+                    pending_mask |= 1 << 24;
+                }
+                if !self.uncertain_v1_detaches.is_empty() {
+                    pending_mask |= 1 << 25;
+                }
+                if self.has_quarantined_video_ctx_blocks() {
+                    pending_mask |= 1 << 26;
+                }
+                if self.pending_unmap_invalidation_pdb != 0
+                    || !self.pending_unmap_invalidation_pdbs.is_empty()
+                    || self.pending_unmap_invalidation_overflow
+                {
+                    pending_mask |= 1 << 27;
+                }
                 unsafe {
                     nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_UNCONFIRMED, pending);
+                    nv_rs_bringup_note(self.pci, NOTE_PT_QUIESCENCE_MASK, pending_mask);
                 }
             }
         }
