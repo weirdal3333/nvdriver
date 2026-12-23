@@ -86,7 +86,7 @@ MODULE_PARM_DESC(gm200_memclk_auto,
                  "Tesla M40 PMU memory-clock load/idle governor; requires gm200_memclk_mhz");
 module_param(gm200_memclk_mhz, uint, 0444);
 MODULE_PARM_DESC(gm200_memclk_mhz,
-                 "Tesla M40 PMU memory-clock target MHz: 0=off, 3004=stock P0, 3505=owner-approved OC, 3525..4018=experimental wall-probe steps");
+                 "Tesla M40 PMU memory-clock target MHz: 0=off, 3004=stock P0, 3505=owner-approved; discrete experimental steps: 3525,3540,3548,3557,3570,3580,3591,3600,3620,3650,3676,3700,3762,3800,3847,3900,3933,4000,4018");
 module_param(gm200_memclk_idle_ms, uint, 0444);
 MODULE_PARM_DESC(gm200_memclk_idle_ms,
                  "Continuous idle time before Tesla M40 memory downshift (500..30000 ms; default 2000)");
