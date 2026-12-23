@@ -872,10 +872,15 @@ mod tests {
         rpc::encode_inline(down, 0, &mut cmd).unwrap();
         assert_eq!(simulated_mclk_mhz(M40MemclkTarget::Off), 405);
         assert_eq!(M40MemclkTarget::from_mhz(3505), None);
-        for unsupported in [3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
-            3676, 3700, 3762, 3800, 3847, 3900, 3933, 4000, 4018, 4100]
-        {
-            assert_eq!(M40MemclkTarget::from_mhz(unsupported), None, "{unsupported} MHz must be rejected");
+        for unsupported in [
+            3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676, 3700, 3762, 3800,
+            3847, 3900, 3933, 4000, 4018, 4100,
+        ] {
+            assert_eq!(
+                M40MemclkTarget::from_mhz(unsupported),
+                None,
+                "{unsupported} MHz must be rejected"
+            );
         }
         for m in [
             3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676, 3700, 3762, 3800,
@@ -1072,9 +1077,7 @@ mod tests {
         for sentinel in sentinels {
             let expected_up = sentinel | 0x0000_0020;
             let expected_down = sentinel & !0x0000_0020;
-            for m in [
-                3004u32,
-            ] {
+            for m in [3004u32] {
                 let target = M40MemclkTarget::Stock3004;
                 let enc = encode_up(
                     target,
