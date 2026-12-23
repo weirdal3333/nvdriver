@@ -4215,6 +4215,8 @@ mod pm_tests {
         let dsn = 0x1122_3344_5566_7788u64;
         let uuid = [0xab; 16];
         let boot0 = 0x1200_00a1u32;
+        let old_owner = 0x1001u64;
+        let new_owner = 0x1002u64;
         static MOD_PINS: AtomicU32 = AtomicU32::new(0);
         fn mock_get() -> bool {
             MOD_PINS.fetch_add(1, Ordering::SeqCst);
@@ -4224,12 +4226,14 @@ mod pm_tests {
             MOD_PINS.fetch_sub(1, Ordering::SeqCst);
         }
         MOD_PINS.store(0, Ordering::SeqCst);
-        clear_retained_gm200_clocks_for_identity_with_hooks(id, mock_put);
+        clear_retained_gm200_clocks_for_identity_with_hooks(id, old_owner, mock_put);
 
         // Unverified (dsn == 0 and no fuse UUID) refuses reservation/retention.
-        assert!(!reserve_gm200_clocks_for_identity_with_hooks(id, 0, None, boot0, mock_get));
+        assert!(!reserve_gm200_clocks_for_identity_with_hooks(
+            id, 0, None, boot0, old_owner, mock_get
+        ));
         assert!(!retain_gm200_clocks_for_identity_with_hooks(
-            id, 0, None, boot0, saved, mock_get
+            id, 0, None, boot0, saved, old_owner, mock_get
         ));
         assert!(!has_any_retained_gm200_clocks());
         assert_eq!(MOD_PINS.load(Ordering::SeqCst), 0);
@@ -4240,6 +4244,7 @@ mod pm_tests {
             0,
             Some(uuid),
             boot0,
+            old_owner,
             mock_get
         ));
         assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
@@ -4249,6 +4254,7 @@ mod pm_tests {
             Some(uuid),
             boot0,
             saved,
+            old_owner,
             mock_get
         ));
         assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
@@ -4256,7 +4262,9 @@ mod pm_tests {
 
         // Unavailable identity (transient failed fuse read) preserves the pending snapshot & pin.
         assert_eq!(
-            load_retained_gm200_clocks_verified_with_hooks(id, 0, None, boot0, mock_put),
+            load_retained_gm200_clocks_verified_with_hooks(
+                id, 0, None, boot0, old_owner, mock_put
+            ),
             Gm200LoadResult::UnverifiedPending
         );
         assert!(has_any_retained_gm200_clocks());
@@ -4264,7 +4272,9 @@ mod pm_tests {
 
         // Once fuse read recovers, the matching die reloads the preserved snapshot.
         assert_eq!(
-            load_retained_gm200_clocks_verified_with_hooks(id, 0, Some(uuid), boot0, mock_put),
+            load_retained_gm200_clocks_verified_with_hooks(
+                id, 0, Some(uuid), boot0, old_owner, mock_put
+            ),
             Gm200LoadResult::Matched(saved)
         );
         // Confirmed replacement device (different fuse UUID) retires the stale record & pin.
@@ -4274,6 +4284,7 @@ mod pm_tests {
                 0,
                 Some([0xcd; 16]),
                 boot0,
+                new_owner,
                 mock_put
             ),
             Gm200LoadResult::None
@@ -4283,14 +4294,26 @@ mod pm_tests {
 
         // Verified via PCIe DSN retains, reloads, and clears cleanly with balanced module pin.
         assert!(retain_gm200_clocks_for_identity_with_hooks(
-            id, dsn, None, boot0, saved, mock_get
+            id, dsn, None, boot0, saved, old_owner, mock_get
         ));
         assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
         assert_eq!(
-            load_retained_gm200_clocks_verified_with_hooks(id, dsn, None, boot0, mock_put),
+            load_retained_gm200_clocks_verified_with_hooks(
+                id, dsn, None, boot0, new_owner, mock_put
+            ),
             Gm200LoadResult::Matched(saved)
         );
-        clear_retained_gm200_clocks_for_identity_with_hooks(id, mock_put);
+        // A stale owner must not clear the matching die's snapshot after the new
+        // KernelGpu owner has claimed it during reprobe.
+        clear_retained_gm200_clocks_for_identity_with_hooks(id, old_owner, mock_put);
+        assert!(has_any_retained_gm200_clocks());
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
+        // Nor may the old owner overwrite the newer owner's retained snapshot.
+        assert!(!retain_gm200_clocks_for_identity_with_hooks(
+            id, dsn, None, boot0, saved, old_owner, mock_get
+        ));
+        assert_eq!(MOD_PINS.load(Ordering::SeqCst), 1);
+        clear_retained_gm200_clocks_for_identity_with_hooks(id, new_owner, mock_put);
         assert!(!has_any_retained_gm200_clocks());
         assert_eq!(MOD_PINS.load(Ordering::SeqCst), 0);
     }
