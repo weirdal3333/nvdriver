@@ -66,7 +66,9 @@ struct MockGm200Regs {
     ignore_gpc_alt_src_revert: bool,
     ignore_xbar_div_write: bool,
     ignore_xbar_div_810_write: bool,
+    ignore_xbar_div_540_write: bool,
     ignore_gpc_div_324_write: bool,
+    ignore_gpc_pll_restore_write: bool,
     ignore_dram_alt_src_write: bool,
     ignore_dram_ldiv_restore: bool,
     fail_refm_boost_lock: bool,
@@ -132,7 +134,9 @@ impl MockGm200Regs {
             ignore_gpc_alt_src_revert: false,
             ignore_xbar_div_write: false,
             ignore_xbar_div_810_write: false,
+            ignore_xbar_div_540_write: false,
             ignore_gpc_div_324_write: false,
+            ignore_gpc_pll_restore_write: false,
             ignore_dram_alt_src_write: false,
             ignore_dram_ldiv_restore: false,
             fail_refm_boost_lock: false,
@@ -204,9 +208,16 @@ impl RegisterIo for MockGm200Regs {
         if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
             return Ok(());
         }
+        if offset == GPC_PLL
+            && self.ignore_gpc_pll_restore_write
+            && value == 0x0001_0020
+        {
+            return Ok(());
+        }
         if offset == XBAR_ALT_DIV
             && (self.ignore_xbar_div_write
-                || (self.ignore_xbar_div_810_write && value == ONESRC_DIV_810))
+                || (self.ignore_xbar_div_810_write && value == ONESRC_DIV_810)
+                || (self.ignore_xbar_div_540_write && value == ONESRC_DIV_540))
         {
             return Ok(());
         }
@@ -970,6 +981,57 @@ fn rollback_and_teardown_confirm_handoffs_and_programming() {
         restore_gm200_clocks(&mut io_ldiv, &mut saved_ldiv, |_| {}),
         Err(Gm200RestoreError::MclkRestoreIncomplete)
     );
+}
+
+
+#[test]
+fn dropped_gpc_pll_restore_write_keeps_recovery_pending() {
+    let mut io = MockGm200Regs::idle_p8();
+    let boot_snapshot = io.regs;
+    let mut saved = boost_gm200_clocks(&mut io, |_| {}).expect("GM200 P8 must boost");
+    assert!(saved.gpc_pll_active);
+
+    // A dropped final write to the exact boot value must not be mistaken for a
+    // successful restore merely because PLL_ACTIVE_MASK is already clear.
+    io.ignore_gpc_pll_restore_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+        Err(Gm200RestoreError::GpcRestoreIncomplete)
+    );
+    assert!(saved.gpc_restore_needed);
+    assert!(saved.needs_restore());
+    assert_ne!(io.get(GPC_PLL), Some(0x0001_0020));
+
+    io.ignore_gpc_pll_restore_write = false;
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert!(!saved.needs_restore());
+    assert_eq!(io.regs, boot_snapshot);
+}
+
+#[test]
+fn dropped_onesrc_540_step_blocks_405_restore_for_that_domain() {
+    let mut io = MockGm200Regs::idle_p8();
+    let boot_snapshot = io.regs;
+    let mut saved = boost_gm200_clocks(&mut io, |_| {}).expect("GM200 P8 must boost");
+
+    // Drop only XBAR's 540 MHz intermediate step while allowing its 405 MHz write.
+    // Teardown must not jump directly from 810 MHz to 405 MHz on that domain.
+    io.ignore_xbar_div_540_write = true;
+    assert_eq!(
+        restore_gm200_clocks(&mut io, &mut saved, |_| {}),
+        Err(Gm200RestoreError::OneSrcRestoreIncomplete)
+    );
+    assert!(saved.onesrc_restore_needed);
+    assert_eq!(io.get(GPC_ALT_DIV), Some(ONESRC_DIV_405));
+    assert_eq!(io.get(LTC_ALT_DIV), Some(ONESRC_DIV_405));
+    assert_eq!(io.get(SYS_ALT_DIV), Some(ONESRC_DIV_405));
+    assert_eq!(io.get(XBAR_ALT_DIV), Some(ONESRC_DIV_810));
+
+    // Retry performs the missing 810 -> 540 -> 405 transition after the fault clears.
+    io.ignore_xbar_div_540_write = false;
+    assert_eq!(restore_gm200_clocks(&mut io, &mut saved, |_| {}), Ok(()));
+    assert!(!saved.needs_restore());
+    assert_eq!(io.regs, boot_snapshot);
 }
 
 #[test]
