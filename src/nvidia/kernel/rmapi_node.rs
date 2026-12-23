@@ -4436,16 +4436,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 let userd_res = if has_evo {
                     engine.init_maxwell_userd_bar1()
                 } else {
-                    Ok(())
+                    crate::evo_display::configure_headless_maxwell_bar1(
+                        gpu_id,
+                        pci,
+                        total_vram,
+                        legacy_bar1_size,
+                    )
+                    .and_then(|()| engine.init_maxwell_userd_bar1())
                 };
                 userd_res.and_then(|()| engine.arm_maxwell_irq())
             } else {
                 Err(-19)
             };
             if let Err(err) = setup_res {
-                if has_evo {
-                    crate::evo_display::unregister_pre_gsp_display(gpu_id);
-                }
+                crate::evo_display::unregister_pre_gsp_display(gpu_id);
                 let _ = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).deactivate_gpu(gpu_id);
                 if let Some(facts) = node.gpus.facts_mut(gpu_id) {
                     facts.video = None;
