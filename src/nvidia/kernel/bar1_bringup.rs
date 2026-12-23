@@ -1040,7 +1040,12 @@ impl PraminBar1Io<'_> {
         let address = page + (u64::from(relative) % PAGE);
         let start = u64::from(PRAMIN) + (address & 0xffff);
         let written = (|| {
-            pci_write32_checked(self.pci, window, (address >> 16) as u32)?;
+            let selected = (address >> 16) as u32;
+            pci_write32_checked(self.pci, window, selected)?;
+            let readback = read_pri32(self.pci, PRAMIN_WINDOW_REGISTER)?;
+            if readback != selected {
+                return Err(NvStatus::INVALID_STATE);
+            }
             for (i, word) in words.enumerate() {
                 pci_write32_checked(self.pci, start + 4 * i as u64, word)?;
             }
