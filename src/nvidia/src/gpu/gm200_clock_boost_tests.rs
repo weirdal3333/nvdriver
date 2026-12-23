@@ -208,10 +208,7 @@ impl RegisterIo for MockGm200Regs {
         if offset == GPC_ALT_SRC && self.ignore_gpc_alt_src_revert && value == 3 {
             return Ok(());
         }
-        if offset == GPC_PLL
-            && self.ignore_gpc_pll_restore_write
-            && value == 0x0001_0020
-        {
+        if offset == GPC_PLL && self.ignore_gpc_pll_restore_write && value == 0x0001_0020 {
             return Ok(());
         }
         if offset == XBAR_ALT_DIV
@@ -982,7 +979,6 @@ fn rollback_and_teardown_confirm_handoffs_and_programming() {
         Err(Gm200RestoreError::MclkRestoreIncomplete)
     );
 }
-
 
 #[test]
 fn dropped_gpc_pll_restore_write_keeps_recovery_pending() {
