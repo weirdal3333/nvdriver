@@ -4979,6 +4979,244 @@ fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+struct Gm200M40RuntimeGovernors {
+    core: nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkGovernor,
+    mem: nv_rs_core::gpu::m40_memclk_governor::M40MemclkGovernor,
+    mem_target: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
+    mem_active: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
+    mem_restore_failed: bool,
+    mem_gate_uncertain: bool,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Gm200M40RuntimeGovernors {
+    fn from_module_params() -> Self {
+        use nv_rs_core::gpu::{
+            gm200_clock_boost::Gm200ClockMode,
+            m40_memclk_up::M40MemclkTarget,
+        };
+        let core_mode = unsafe { nv_rs_gm200_core_clock_mode() };
+        let core_target = unsafe { nv_rs_gm200_gpc_khz() };
+        let core_enabled = unsafe { nv_rs_gm200_core_clock_auto() }
+            && core_mode == 2
+            && core_target != 0;
+        let mem_target = M40MemclkTarget::from_mhz(unsafe { nv_rs_gm200_memclk_mhz() })
+            .filter(|target| *target != M40MemclkTarget::Off);
+        let mem_enabled = unsafe { nv_rs_gm200_memclk_auto() } && mem_target.is_some();
+        let core_idle_ms = unsafe { nv_rs_gm200_core_clock_idle_ms() };
+        let mem_idle_ms = unsafe { nv_rs_gm200_memclk_idle_ms() };
+        // Keep unknown modes fail-closed. The core target is re-validated against
+        // the live M40 VBIOS on every UP transition by the existing clock engine.
+        let _ = Gm200ClockMode::from_param(core_mode, core_target);
+        Self {
+            core: nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkGovernor::new(
+                core_enabled,
+                false,
+                core_idle_ms,
+            ),
+            mem: nv_rs_core::gpu::m40_memclk_governor::M40MemclkGovernor::new(
+                mem_enabled,
+                false,
+                mem_idle_ms,
+            ),
+            mem_target,
+            mem_active: None,
+            mem_restore_failed: false,
+            mem_gate_uncertain: false,
+        }
+    }
+
+    fn any_enabled(&self) -> bool {
+        self.core.is_enabled() || self.mem.is_enabled()
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_m40_read_activity_and_thermal(
+    guard: &mut LockedGpuRegisters,
+) -> (Option<bool>, bool) {
+    let valid = |value: u32| {
+        value != u32::MAX && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value)
+    };
+    let boot0 = match guard.read(0) {
+        Ok(value) if valid(value) => value,
+        _ => return (None, false),
+    };
+    let pmc_enable = match guard.read(0x0000_0200) {
+        Ok(value) if valid(value) => value,
+        _ => return (None, false),
+    };
+    let gr_cur_ctx = match guard.read(0x0040_9b00) {
+        Ok(value) if valid(value) => value,
+        _ => return (None, false),
+    };
+    let gr_status = match guard.read(0x0040_0700) {
+        Ok(value) if valid(value) => value,
+        _ => return (None, false),
+    };
+    let engine_status = match guard.read(0x0000_2640) {
+        Ok(value) if valid(value) => value,
+        _ => return (None, false),
+    };
+    let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
+        pmc_enable,
+        gr_cur_ctx,
+        gr_status,
+        engine_status,
+    );
+    // Fail closed on a hot or unreadable die sensor. This is the M40 VBIOS 87 C
+    // thermal target with a 2 C governor margin; no clock raise is allowed above it.
+    let thermal_safe = nv_rs_core::gpu::reclock_thermal_guard::reclock_gate(
+        boot0,
+        |reg| guard.read(reg).unwrap_or(u32::MAX),
+    )
+    .allows();
+    (Some(busy), thermal_safe)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_m40_run_memclk(
+    lease: &GpuLease,
+    store: &mut crate::gm200_pmu_script::StoreGuard,
+    up: bool,
+    target: nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget,
+) -> Result<(), crate::gm200_pmu_script::MemclkRunError> {
+    let mut guard = unsafe { lease.lock_register_io() }
+        .map_err(crate::gm200_pmu_script::MemclkRunError::PreSend)?;
+    if up {
+        crate::gm200_pmu_script::run_memclk_up(&mut guard, store, target)
+    } else {
+        crate::gm200_pmu_script::run_memclk_down(&mut guard, store)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_m40_governor_tick(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    store: &mut crate::gm200_pmu_script::StoreGuard,
+    governors: &mut Gm200M40RuntimeGovernors,
+    elapsed_ms: u32,
+) {
+    use nv_rs_core::gpu::{
+        m40_coreclk_governor::M40CoreclkAction,
+        m40_memclk_governor::M40MemclkAction,
+        m40_memclk_up::M40MemclkTarget,
+    };
+    let (busy, thermal_safe) = match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => gm200_m40_read_activity_and_thermal(&mut guard),
+        Err(_) => (None, false),
+    };
+
+    let core_action = if thermal_safe {
+        governors.core.observe(busy, elapsed_ms)
+    } else if governors.core.is_high() {
+        // A hot or unreadable sensor requests immediate return to the saved clocks.
+        governors.core.observe(Some(false), 30_000)
+    } else {
+        M40CoreclkAction::None
+    };
+    match core_action {
+        M40CoreclkAction::Up => {
+            if restore_pending_and_apply_gm200_clock_policy(lease) {
+                governors.core.transition_succeeded(M40CoreclkAction::Up);
+            } else {
+                governors.core.transition_failed(true);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, 1) };
+            }
+        }
+        M40CoreclkAction::Down => {
+            if restore_gm200_runtime_clocks(lease).is_none() {
+                governors.core.transition_succeeded(M40CoreclkAction::Down);
+            } else {
+                governors.core.transition_failed(true);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, 2) };
+            }
+        }
+        M40CoreclkAction::None => {}
+    }
+
+    let mem_action = if thermal_safe {
+        governors.mem.observe(busy, elapsed_ms)
+    } else if governors.mem.is_high() {
+        governors.mem.observe(Some(false), 30_000)
+    } else {
+        M40MemclkAction::None
+    };
+    match mem_action {
+        M40MemclkAction::Up => {
+            let target = governors.mem_target.unwrap_or(M40MemclkTarget::Off);
+            if target == M40MemclkTarget::Off {
+                governors.mem.transition_failed(false);
+                return;
+            }
+            match gm200_m40_run_memclk(lease, store, true, target) {
+                Ok(()) => {
+                    governors.mem_active = Some(target);
+                    governors.mem.transition_succeeded(M40MemclkAction::Up);
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_02ea, target.mhz()) };
+                }
+                Err(err) => {
+                    let sent = !matches!(err, crate::gm200_pmu_script::MemclkRunError::PreSend(_));
+                    if sent {
+                        governors.mem_active = Some(target);
+                    }
+                    if matches!(
+                        err,
+                        crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
+                    ) {
+                        governors.mem_gate_uncertain = true;
+                        store.mark_stopped();
+                        gm200_set_acr_recovery_pending(pci);
+                    }
+                    governors.mem_restore_failed |= governors.mem_active.is_some();
+                    governors.mem.transition_failed(governors.mem_active.is_some());
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err)) };
+                }
+            }
+        }
+        M40MemclkAction::Down => {
+            if governors.mem_active.is_some() {
+                match gm200_m40_run_memclk(lease, store, false, M40MemclkTarget::Off) {
+                    Ok(()) => {
+                        governors.mem_active = None;
+                        governors.mem.transition_succeeded(M40MemclkAction::Down);
+                        unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
+                    }
+                    Err(err) => {
+                        governors.mem_restore_failed = true;
+                        if matches!(
+                            err,
+                            crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
+                        ) {
+                            governors.mem_gate_uncertain = true;
+                            store.mark_stopped();
+                            gm200_set_acr_recovery_pending(pci);
+                        }
+                        governors.mem.transition_failed(true);
+                        unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err)) };
+                    }
+                }
+            }
+        }
+        M40MemclkAction::None => {}
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn memclk_error_code(err: crate::gm200_pmu_script::MemclkRunError) -> u32 {
+    match err {
+        crate::gm200_pmu_script::MemclkRunError::PreSend(errno)
+        | crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(errno) => errno as u32,
+        crate::gm200_pmu_script::MemclkRunError::PollTimeout(status) => 0x8000_0000 | status,
+    }
+}
+
 /// Apply the explicitly configured GM200 clock policy after runtime activation.
 ///
 /// Kept out of the large Pascal pre-GSP startup routine so VBIOS/clock-policy
