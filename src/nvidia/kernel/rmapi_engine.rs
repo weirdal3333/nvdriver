@@ -14035,21 +14035,11 @@ impl LiveEngine {
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
-        for rl in 0..MAX_RUNLISTS {
-            for b in 0..2 {
-                self.runlist_bufs[rl][b] = core::hint::black_box(0);
-            }
-            self.runlist_flip[rl] = 0;
-            self.runlist_pending[rl] = [false; 2];
-        }
+        self.clear_runlist_state();
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
-                    }
+                    self.clear_runlist_state();
                     self.vram_cursor = runlist_saved_cursor;
                     if self.has_pascal_userd_bar1() {
                         let _ = self.restore_pascal_userd_bar1();
