@@ -476,7 +476,12 @@ fn run_encoded_script(
                 nv_rs_bringup_note(pci, 0x4c47_02e4, u32::from(reply.stopped_at));
                 nv_rs_bringup_note(pci, 0x4c47_02e5, mclk);
             }
-            if reply.status != 0 {
+            if !memclk_reply_status_ok(is_up, reply.status, &mut |reg| {
+                guard
+                    .read(reg)
+                    .ok()
+                    .filter(|&v| v != u32::MAX && (v & 0xfff0_0000) != 0xbad0_0000)
+            }) {
                 return Err(MemclkRunError::PollTimeout(reply.status));
             }
             Ok(())
@@ -1321,6 +1326,17 @@ pub(crate) fn is_verified_m40_trigger2_0x3f(
     .all(|&r| read_reg(r) == Some(0x0a))
 }
 
+/// A nonzero completion mask is accepted only for the narrowly verified M40
+/// UP Trigger-2 residual. Other statuses (and every nonzero DOWN status) fail.
+#[inline]
+fn memclk_reply_status_ok(
+    is_up: bool,
+    status: u32,
+    read_reg: &mut impl FnMut(u32) -> Option<u32>,
+) -> bool {
+    status == 0 || (is_up && is_verified_m40_trigger2_0x3f(status, read_reg))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1354,6 +1370,29 @@ mod tests {
         assert_eq!(REPLY_WAIT_ITERS, 200_000);
         let mut empty = StoreGuard::empty();
         empty.mark_stopped();
+    }
+
+    #[test]
+    fn memory_clock_reply_accepts_only_verified_up_trigger2_residual() {
+        let valid = |r: u32| -> Option<u32> {
+            Some(match r {
+                0x13_7390 => 0x0002_0002,
+                0x13_73f4 => 0x12,
+                0x13_2000 => 0x9803_0001,
+                0x13_2020 => 0x2003_0001,
+                0x10_f200 => 0x3acf_1000,
+                0x00_1620 => 0x0002_aaab,
+                0x11_0974 | 0x11_1974 | 0x11_2974 | 0x11_3974 | 0x11_4974 | 0x11_5974 => 0x0a,
+                _ => 0,
+            })
+        };
+        assert!(memclk_reply_status_ok(true, 0, &mut |_| None));
+        assert!(memclk_reply_status_ok(true, 0x3f, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(false, 0x3f, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(true, 0x01, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(true, 0x3f, &mut |r| {
+            if r == 0x11_5974 { Some(0x0b) } else { valid(r) }
+        }));
     }
 
     #[test]
