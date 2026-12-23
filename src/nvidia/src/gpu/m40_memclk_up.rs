@@ -1077,28 +1077,25 @@ mod tests {
         for sentinel in sentinels {
             let expected_up = sentinel | 0x0000_0020;
             let expected_down = sentinel & !0x0000_0020;
-            for m in [3004u32] {
-                let target = M40MemclkTarget::Stock3004;
-                let enc = encode_up(
-                    target,
-                    &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
-                    &mut words,
-                )
-                .unwrap();
-                validate_script(enc).unwrap();
-                let hits: std::vec::Vec<usize> = enc
-                    .windows(2)
-                    .enumerate()
-                    .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
-                    .collect();
-                assert_eq!(hits.len(), 1, "up {m}: expected single encoded 0x10fd40");
-                let p = hits[0];
-                assert_eq!(enc[p + 1], expected_up, "up {m}: sentinel {sentinel:#010x}");
-                assert_eq!(enc[p - 2], 0x10_f69c);
-                assert_eq!(enc[p - 1], 0x0000_0000);
-                assert_eq!(enc[p + 2], 0x10_f824);
-                assert_eq!(enc[p + 3], 0x806f_ff84);
-            }
+            let enc = encode_up(
+                M40MemclkTarget::Stock3004,
+                &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
+                &mut words,
+            )
+            .unwrap();
+            validate_script(enc).unwrap();
+            let hits: std::vec::Vec<usize> = enc
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
+                .collect();
+            assert_eq!(hits.len(), 1, "up3004: expected single encoded 0x10fd40");
+            let p = hits[0];
+            assert_eq!(enc[p + 1], expected_up, "up3004: sentinel {sentinel:#010x}");
+            assert_eq!(enc[p - 2], 0x10_f69c);
+            assert_eq!(enc[p - 1], 0x0000_0000);
+            assert_eq!(enc[p + 2], 0x10_f824);
+            assert_eq!(enc[p + 3], 0x806f_ff84);
             let enc_dn = encode_down(
                 &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
                 &mut words,
