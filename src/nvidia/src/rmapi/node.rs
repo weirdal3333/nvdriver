@@ -7828,7 +7828,7 @@ mod version_negotiation_tests {
             0xa1,
         ));
         gpu.facts.as_mut().unwrap().display_fuse =
-            Some(crate::rmapi::gpu::DisplayFuse { jtag: 0, fuse: 0 });
+            Some(crate::rmapi::node::DisplayFuse { jtag: 0, fuse: 0 });
         node.gpus.add(gpu).unwrap();
         node.gpu_open(0).unwrap();
 
