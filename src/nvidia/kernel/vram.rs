@@ -296,7 +296,10 @@ impl VramOwner {
         let err = |e| ServiceError::Unavailable(e);
         let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, bytes.len(), guard)?;
-        let mut io = RegisterIo { guard, last: None };
+        let mut io = RegisterIo {
+            guard: &mut *guard,
+            last: None,
+        };
         let result = w.window.read(&mut io, mapping.range.start, bytes);
         let last = io.last;
         drop(io);
@@ -315,7 +318,10 @@ impl VramOwner {
         let err = |e| ServiceError::Unavailable(e);
         let _pramin = guard.try_lock_pramin().map_err(|e| err(Error::Kernel(e)))?;
         let w = self.operation_window(mapping, source.len(), guard)?;
-        let mut io = RegisterIo { guard, last: None };
+        let mut io = RegisterIo {
+            guard: &mut *guard,
+            last: None,
+        };
         let result = w.window.write(&mut io, mapping.range.start, source);
         let last = io.last;
         drop(io);
