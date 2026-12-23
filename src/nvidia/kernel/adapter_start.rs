@@ -1007,6 +1007,38 @@ fn finish_stage_teardown(
     teardown_result
 }
 
+
+#[inline(never)]
+fn make_bar2_plan(
+    pci: *mut core::ffi::c_void,
+    computed: &placement::Placement,
+) -> Result<bar2_setup::Plan, i32> {
+    let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
+    let inputs = bar2_setup::Inputs {
+        visible_limit: computed.ranges.visible_limit,
+        hidden_base: computed.ranges.hidden_base,
+        hidden_limit: computed.ranges.hidden_limit,
+        rm_aperture_limit: placement::DEFAULT_RM_APERTURE_LIMIT,
+        // `bar2_setup::Plan` places [BAR1_inst, BAR2_inst, PD, PT] starting at
+        // `reserved_base`. On display-enabled GV100 SKUs, DisplayInstanceMemory
+        // precedes BAR1_inst inside `[computed.reserved_base .. bar1_instance_block())`;
+        // on headless Tesla V100 `layout.bar1_instance == 0` so this is identical.
+        reserved_base: computed.bar1_instance_block(),
+        // _nv039600rm: MemoryManager+830 megabytes less 1 MiB.
+        default_window: (computed.megabytes << 20) - 0x10_0000,
+        flush_page: computed.flush_page,
+        verify_page: computed.test_page,
+    };
+    match bar2_setup::Plan::new(inputs) {
+        Ok(plan) => Ok(plan),
+        Err(error) => {
+            note(NOTE_BAR2_STAGE, 0xffff_0002);
+            note(NOTE_BAR2_STAGE, bar2_error_code(error));
+            Err(-95)
+        }
+    }
+}
+
 #[inline(never)]
 fn bar2_bringup(
     lease: &GpuLease,
@@ -1026,29 +1058,7 @@ fn bar2_bringup(
     .map_err(|_| -95)?;
     let computed = compute_placement(guard, verified_display)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
-    let inputs = bar2_setup::Inputs {
-        visible_limit: computed.ranges.visible_limit,
-        hidden_base: computed.ranges.hidden_base,
-        hidden_limit: computed.ranges.hidden_limit,
-        rm_aperture_limit: placement::DEFAULT_RM_APERTURE_LIMIT,
-        // `bar2_setup::Plan` places [BAR1_inst, BAR2_inst, PD, PT] starting at
-        // `reserved_base`. On display-enabled GV100 SKUs, DisplayInstanceMemory
-        // precedes BAR1_inst inside `[computed.reserved_base .. bar1_instance_block())`;
-        // on headless Tesla V100 `layout.bar1_instance == 0` so this is identical.
-        reserved_base: computed.bar1_instance_block(),
-        // _nv039600rm: MemoryManager+830 megabytes less 1 MiB.
-        default_window: (computed.megabytes << 20) - 0x10_0000,
-        flush_page: computed.flush_page,
-        verify_page: computed.test_page,
-    };
-    let plan = match bar2_setup::Plan::new(inputs) {
-        Ok(plan) => plan,
-        Err(error) => {
-            note(NOTE_BAR2_STAGE, 0xffff_0002);
-            note(NOTE_BAR2_STAGE, bar2_error_code(error));
-            return Err(-95);
-        }
-    };
+    let plan = make_bar2_plan(pci, &computed)?;
     let mapped = unsafe { nv_rs_pci_bar2_map(pci, plan.bar2_mapping_bytes()) };
     if mapped != 0 {
         note(NOTE_BAR2_STAGE, 0xffff_0003);
