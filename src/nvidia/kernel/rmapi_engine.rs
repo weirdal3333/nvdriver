@@ -16521,13 +16521,18 @@ impl Engine for LiveEngine {
         offset: u32,
         bytes: u32,
     ) -> NvStatus {
-        self.pramin_zero(instance.address + u64::from(offset), u64::from(bytes));
-        status::OK
+        if (bytes & 3) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        self.pramin_zero_checked(instance.address + u64::from(offset), u64::from(bytes))
+            .map_or_else(|st| st, |_| status::OK)
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
         for &(offset, val) in words {
-            self.pramin_write32(instance.address + u64::from(offset), val);
+            if let Err(st) = self.pramin_write32_checked(instance.address + u64::from(offset), val) {
+                return st;
+            }
         }
         status::OK
     }
@@ -16545,9 +16550,8 @@ impl Engine for LiveEngine {
         } else {
             value
         };
-        self.pramin_write32(base, value as u32);
-        self.pramin_write32(base + 4, (value >> 32) as u32);
-        status::OK
+        self.pramin_write64_checked(base, value)
+            .map_or_else(|(st, _may_have_stored)| st, |_| status::OK)
     }
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
@@ -16563,9 +16567,12 @@ impl Engine for LiveEngine {
         set: u32,
     ) -> NvStatus {
         let addr = instance.address + u64::from(offset);
-        let cur = self.pramin_read32(addr);
-        self.pramin_write32(addr, (cur & !clear) | set);
-        status::OK
+        let cur = match pramin_read32_checked_pci(self.pci, addr) {
+            Ok(value) => value,
+            Err(st) => return st,
+        };
+        self.pramin_write32_checked(addr, (cur & !clear) | set)
+            .map_or_else(|st| st, |_| status::OK)
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -16631,8 +16638,13 @@ impl Engine for LiveEngine {
                 return status::INVALID_STATE;
             }
         } else {
-            self.pramin_zero(address, u64::from(bytes));
-            self.flush_bus();
+            if self
+                .pramin_zero_checked(address, u64::from(bytes))
+                .is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                return status::INVALID_STATE;
+            }
         }
         status::OK
     }
