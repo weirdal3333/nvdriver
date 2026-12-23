@@ -323,10 +323,7 @@ mod tests {
         assert_eq!(small_pt_bytes(true), 256 * 1024);
         assert_eq!(big_pt_slots(), 1024);
         assert_eq!(big_pt_bytes(), 8 * 1024);
-        assert_eq!(
-            va_indices_big(va, false),
-            (0x3c00, 0x0100)
-        );
+        assert_eq!(va_indices_big(va, false), (0x3c00, 0x0100));
         assert_eq!(
             va_indices_big(0x0000_00f0_03ff_0000, false),
             (0x3c00, 0x03ff)
@@ -350,20 +347,10 @@ mod tests {
             );
             assert_eq!(split_64k_pte(big_vid, sub), expected);
         }
-        let big_peer = make_pte(
-            Aperture::Peer(5),
-            0x0_8000_0000,
-            Protection::ReadOnly,
-            true,
-        );
+        let big_peer = make_pte(Aperture::Peer(5), 0x0_8000_0000, Protection::ReadOnly, true);
         assert_eq!(
             split_64k_pte(big_peer, 15),
-            make_pte(
-                Aperture::Peer(5),
-                0x0_8000_f000,
-                Protection::ReadOnly,
-                true,
-            )
+            make_pte(Aperture::Peer(5), 0x0_8000_f000, Protection::ReadOnly, true,)
         );
 
         assert!(phys_fits(Aperture::SystemCoherent, (1u64 << 40) - PAGE_4K));
