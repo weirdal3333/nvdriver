@@ -10899,21 +10899,11 @@ impl LiveEngine {
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
-        for rl in 0..MAX_RUNLISTS {
-            for b in 0..2 {
-                self.runlist_bufs[rl][b] = core::hint::black_box(0);
-            }
-            self.runlist_flip[rl] = 0;
-            self.runlist_pending[rl] = [false; 2];
-        }
+        self.clear_runlist_state();
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
-                    }
+                    self.clear_runlist_state();
                     self.vram_cursor = runlist_saved_cursor;
                     self.pci = core::ptr::null_mut();
                     return Err(-12);
@@ -13911,6 +13901,21 @@ impl LiveEngine {
         result
     }
 
+    /// Clear runlist state with scalar volatile stores so optimized code
+    /// cannot introduce a forbidden out-of-line `memset` call into the kernel object.
+    #[inline(never)]
+    fn clear_runlist_state(&mut self) {
+        for index in 0..MAX_RUNLISTS {
+            unsafe {
+                core::ptr::write_volatile(&mut self.runlist_bufs[index][0], 0);
+                core::ptr::write_volatile(&mut self.runlist_bufs[index][1], 0);
+                core::ptr::write_volatile(&mut self.runlist_flip[index], 0);
+                core::ptr::write_volatile(&mut self.runlist_pending[index][0], false);
+                core::ptr::write_volatile(&mut self.runlist_pending[index][1], false);
+            }
+        }
+    }
+
     /// Aborts a Maxwell legacy activation before the engine is published. A failed
     /// PRAMIN restore keeps the PCI identity attached so `available()` quarantines
     /// this slot until the shared PRAMIN recovery path clears the dirty latch.
@@ -13923,11 +13928,7 @@ impl LiveEngine {
         self.vram_cursor = initial_cursor;
         self.dummy_page = 0;
         self.gr_ctx_vram = 0;
-        for rl in 0..MAX_RUNLISTS {
-            self.runlist_bufs[rl] = [0; 2];
-            self.runlist_flip[rl] = 0;
-            self.runlist_pending[rl] = [false; 2];
-        }
+        self.clear_runlist_state();
         if !crate::gpu::pramin_is_dirty(self.pci) {
             self.pci = core::ptr::null_mut();
             self.gpu_id = 0;
@@ -14071,11 +14072,7 @@ impl LiveEngine {
         if profile.id.is_maxwell()
             && main_sz.div_ceil(0x1000) > (MAXWELL_TSG_CTX_VA_STRIDE / 0x1000)
         {
-            for clear_rl in 0..MAX_RUNLISTS {
-                for clear_b in 0..2 {
-                    self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                }
-            }
+            self.clear_runlist_state();
             self.vram_cursor = runlist_saved_cursor;
             if self.has_pascal_userd_bar1() {
                 let _ = self.restore_pascal_userd_bar1();
