@@ -1859,6 +1859,12 @@ impl SysmemPageTree {
             let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
                 return false;
             };
+            if !self.v1_big_128k
+                && self.find_big_child(0, pde_idx).is_some()
+                && !self.split_64k_if_valid(0, pde_idx, va, pt, false, tlb)
+            {
+                return false;
+            }
             return self.write64(pt, u32::from(pte_idx) * 8, pte);
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
@@ -1912,9 +1918,32 @@ impl SysmemPageTree {
             if ptes.len() > slots - start_ip {
                 return false;
             }
+            if !self.v1_big_128k
+                && self.find_big_child(0, pde_idx).is_some()
+            {
+                let Some(table) = self.find_or_alloc_child(0, pde_idx, 1) else {
+                    return false;
+                };
+                let pde_base = u64::from(pde_idx) << 26;
+                let first_chunk = start_ip >> 4;
+                let last_chunk = (start_ip + ptes.len() - 1) >> 4;
+                for chunk in first_chunk..=last_chunk {
+                    let chunk_va = pde_base | ((chunk as u64) << 16);
+                    if !self.split_64k_if_valid(
+                        0,
+                        pde_idx,
+                        chunk_va,
+                        table,
+                        false,
+                        SplitTlb::Locked,
+                    ) {
+                        return false;
+                    }
+                }
+                return self.write64_batch(table, (start_ip as u32) * 8, ptes);
+            }
             if let Some(table) = self.find_child(0, pde_idx) {
-                self.write64_batch(table, (start_ip as u32) * 8, ptes);
-                return true;
+                return self.write64_batch(table, (start_ip as u32) * 8, ptes);
             }
             if usize::from(pde_idx) >= self.children(0).len() {
                 return false;
@@ -1922,12 +1951,21 @@ impl SysmemPageTree {
             let Some(table) = self.alloc_page(1) else {
                 return false;
             };
-            self.write64_batch(table, (start_ip as u32) * 8, ptes);
-            if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, table) {
+            if !self.write64_batch(table, (start_ip as u32) * 8, ptes) {
+                self.release_last_page(table);
                 return false;
             }
-            let pde = self.pde(self.pages.as_slice()[table].phys, false);
-            return self.write64(0, u32::from(pde_idx) * 8, pde);
+            if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, table) {
+                self.release_last_page(table);
+                return false;
+            }
+            let pde = self.v1_dual_pde(self.find_big_child(0, pde_idx), Some(table));
+            if !self.write64(0, u32::from(pde_idx) * 8, pde) {
+                self.children_mut(0)[usize::from(pde_idx)] = 0;
+                self.release_last_page(table);
+                return false;
+            }
+            return true;
         }
         let (_, _, _, i0, ip) = self.indices(va);
         let start_ip = usize::from(ip);
@@ -1999,6 +2037,7 @@ impl SysmemPageTree {
         true
     }
 
+
     fn sysmem_pte_template(&self, prot: Protection, cached: bool, kind: u64) -> u64 {
         let raw = mmu_v2::make_pte_4k_kind(0, false, prot, cached, kind);
         #[cfg(not(nv_rs_edu_guest))]
@@ -2024,6 +2063,16 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1 {
+            let aperture = if is_video {
+                mmu_v1::Aperture::Video
+            } else {
+                mmu_v1::Aperture::SystemCoherent
+            };
+            if !mmu_v1::phys_fits(aperture, phys) {
+                return false;
+            }
+        }
         let pte = self.encode_pte_4k_kind(phys, is_video, prot, cached, kind);
         self.write_pte_4k(va, pte)
     }
@@ -2048,6 +2097,9 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
+        if self.v1 && !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, phys) {
+            return false;
+        }
         let pte = self.encode_pte_4k_kind(phys, false, prot, cached, mmu_v2::PTE_KIND_PITCH);
         let pte = self.convert_pte(pte);
         self.write_pte_4k_in(va, pte, tlb)
@@ -2078,8 +2130,34 @@ impl SysmemPageTree {
                 return true;
             }
             let (pde_idx, pte_idx) = mmu_v1::va_indices_4k(va, self.v1_big_128k);
+            if !self.v1_big_128k
+                && let Some(big_pt) = self.find_big_child(0, pde_idx)
+            {
+                let small_pt = match self.find_child(0, pde_idx) {
+                    Some(pt) => pt,
+                    None => {
+                        let Some(pte_64k) = self.read64(big_pt, u32::from(pte_idx >> 4) * 8) else {
+                            return false;
+                        };
+                        if pte_64k & mmu_v2::PTE_VALID_TRUE == 0 {
+                            return true;
+                        }
+                        if tlb == SplitTlb::Unavailable {
+                            return false;
+                        }
+                        let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
+                            return false;
+                        };
+                        pt
+                    }
+                };
+                if !self.split_64k_if_valid(0, pde_idx, va, small_pt, true, tlb) {
+                    return false;
+                }
+                return self.write64(small_pt, u32::from(pte_idx) * 8, 0);
+            }
             if let Some(table) = self.find_child(0, pde_idx) {
-                self.write64(table, u32::from(pte_idx) * 8, 0);
+                return self.write64(table, u32::from(pte_idx) * 8, 0);
             }
             return true;
         }
@@ -3655,7 +3733,22 @@ fn map_vram_4k_run(
     while done < count {
         let n = (count - done).min(64);
         for i in 0..n {
-            let p = phys + ((done + i) as u64) * PAGE_4K;
+            let Some(p) = ((done + i) as u64)
+                .checked_mul(PAGE_4K)
+                .and_then(|off| phys.checked_add(off))
+            else {
+                return done;
+            };
+            if tree.v1 {
+                let aperture = if is_peer_vram {
+                    mmu_v1::Aperture::Peer(pid)
+                } else {
+                    mmu_v1::Aperture::Video
+                };
+                if !mmu_v1::phys_fits(aperture, p) {
+                    return done;
+                }
+            }
             let raw = if is_peer_vram {
                 tree.encode_pte_peer_4k_kind(p, pid, prot, cached, kind)
             } else {
@@ -3711,6 +3804,17 @@ fn map_external_sysmem_batched(
         let count = remain_total.min(remain_in_window).min(buf.len() as u64) as usize;
         let batch = &mut buf[..count];
         if !page_dma_batch(done / PAGE_4K, batch) {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        }
+        if tree.v1
+            && batch.iter().any(|&dma| {
+                !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, dma)
+            })
+        {
             return Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
