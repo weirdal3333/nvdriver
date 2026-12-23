@@ -932,6 +932,8 @@ fn bar2_diag_verify(
     window: &mut pramin::Window,
     plan: &bar2_setup::Plan,
 ) {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let offset = plan.page_levels_va() as u32;
     for word in [offset, offset + 4] {
@@ -941,20 +943,47 @@ fn bar2_diag_verify(
         }
     }
     let directory = plan.page_directory();
-    let through_pramin =
-        bar2_setup::Io::write32(io, PRAMIN_WINDOW_REGISTER, (directory >> 16) as u32).and_then(
-            |()| {
-                let low = bar2_setup::Io::read32(io, 0x70_0000 + (directory & 0xffff) as u32)?;
-                let high = bar2_setup::Io::read32(io, 0x70_0004 + (directory & 0xffff) as u32)?;
-                Ok((low, high))
-            },
-        );
+    let through_pramin = match io.registers.try_lock_pramin() {
+        Err(errno) => Err(errno),
+        Ok(_pramin) => match io.registers.read(PRAMIN_WINDOW_REGISTER) {
+            Ok(saved) if !is_pri_fault_word(saved) => {
+                let access = (|| {
+                    io.registers
+                        .write(PRAMIN_WINDOW_REGISTER, (directory >> 16) as u32)?;
+                    let low = io
+                        .registers
+                        .read(0x70_0000 + (directory & 0xffff) as u32)?;
+                    let high = io
+                        .registers
+                        .read(0x70_0004 + (directory & 0xffff) as u32)?;
+                    if is_pri_fault_word(low) || is_pri_fault_word(high) {
+                        return Err(-5);
+                    }
+                    Ok((low, high))
+                })();
+                let restored = crate::gpu::pramin_verify_restore(
+                    pci,
+                    io.registers,
+                    saved,
+                    |g, value| g.write(PRAMIN_WINDOW_REGISTER, value).is_ok(),
+                    |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+                );
+                match access {
+                    Ok(value) if restored => Ok(value),
+                    Err(errno) => Err(errno),
+                    Ok(_) => Err(-5),
+                }
+            }
+            Ok(_) => Err(-5),
+            Err(errno) => Err(errno),
+        },
+    };
     match through_pramin {
         Ok((low, high)) => {
             note(NOTE_BAR2_PRAMIN, low);
             note(NOTE_BAR2_PRAMIN, high);
         }
-        Err(status) => note(NOTE_BAR2_PRAMIN, 0x8000_0000 | status.0),
+        Err(errno) => note(NOTE_BAR2_PRAMIN, 0x8000_0000 | errno as u32),
     }
     *window = pramin::Window::new();
     let verified = bar2_setup::set_default_window(io, window, plan)
@@ -1056,8 +1085,8 @@ fn bar2_bringup(
     let pci = guard.pci_token();
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let default_us = bar2_default_us(lease, guard)?;
+    recover_pramin_window(pci, guard)?;
     let computed = compute_placement(guard, verified_display)?;
-    let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
         hidden_base: computed.ranges.hidden_base,
@@ -1105,7 +1134,7 @@ fn bar2_bringup(
             }
         });
     }
-    teardown_bar2(guard, default_us, saved_window, &mut window, &plan, runtime_retirement)?;
+    teardown_bar2(guard, default_us, &mut window, &plan, runtime_retirement)?;
     outcome.map_err(|_| -5)?;
     Ok(computed.heap_after_test().ok())
 }
@@ -1114,7 +1143,6 @@ fn bar2_bringup(
 fn teardown_bar2(
     guard: &mut LockedGpuRegisters,
     default_us: u32,
-    saved_window: u32,
     window: &mut pramin::Window,
     plan: &bar2_setup::Plan,
     runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
@@ -1135,12 +1163,11 @@ fn teardown_bar2(
         nv_rs_bringup_note(pci, NOTE_BAR2_TEARDOWN, status);
         nv_rs_pci_bar2_unmap(pci);
     }
-    let restored = guard.write(PRAMIN_WINDOW_REGISTER, saved_window);
     #[cfg(not(nv_rs_edu_guest))]
     if let (Ok(()), Some(retirement)) = (torn_down, runtime_retirement) {
         unsafe { crate::rmapi_node::confirm_runtime_bar2_disabled(retirement.slot) };
     }
-    restored.and(torn_down.map_err(|_| -5))
+    torn_down.map_err(|_| -5)
 }
 
 /// Unified owner of the GPU lock interval and hardware bring-up stages for
@@ -2387,6 +2414,23 @@ impl Drop for Gm200GrScratchGuard {
 }
 
 #[inline(never)]
+fn recover_pramin_window(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    if crate::gpu::pramin_recover_if_dirty(
+        pci,
+        guard,
+        |g, w| g.write(PRAMIN_WINDOW_REGISTER, w).is_ok(),
+        |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+#[inline(never)]
 fn gm200_pramin_select_checked(guard: &mut LockedGpuRegisters, win: u32) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
     guard.write(0x1700, win)?;
@@ -2404,6 +2448,8 @@ fn gm200_pramin_write_bytes(
     data: &[u8],
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2422,9 +2468,21 @@ fn gm200_pramin_write_bytes(
             cur_win = win;
         }
         let b0 = data[off];
-        let b1 = if off + 1 < data.len() { data[off + 1] } else { 0 };
-        let b2 = if off + 2 < data.len() { data[off + 2] } else { 0 };
-        let b3 = if off + 3 < data.len() { data[off + 3] } else { 0 };
+        let b1 = if off + 1 < data.len() {
+            data[off + 1]
+        } else {
+            0
+        };
+        let b2 = if off + 2 < data.len() {
+            data[off + 2]
+        } else {
+            0
+        };
+        let b3 = if off + 3 < data.len() {
+            data[off + 3]
+        } else {
+            0
+        };
         let w = u32::from_le_bytes([b0, b1, b2, b3]);
         if let Err(e) = guard.write(0x70_0000 + ((addr & 0xffff) as u32), w) {
             res = Err(e);
@@ -2432,7 +2490,17 @@ fn gm200_pramin_write_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     guard.write(0x7_0000, 1)?;
@@ -2460,6 +2528,8 @@ fn gm200_pramin_zero_bytes(
     len: usize,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2483,7 +2553,17 @@ fn gm200_pramin_zero_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     guard.write(0x7_0000, 1)?;
@@ -2511,6 +2591,8 @@ fn gm200_pramin_read_bytes(
     out: &mut [u8],
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+    let pci = guard.pci_token();
+    let _pramin = guard.try_lock_pramin()?;
     let saved = guard.read(0x1700)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
@@ -2529,7 +2611,11 @@ fn gm200_pramin_read_bytes(
             cur_win = win;
         }
         let w = match guard.read(0x70_0000 + ((addr & 0xffff) as u32)) {
-            Ok(v) => v.to_le_bytes(),
+            Ok(v) if !is_pri_fault_word(v) => v.to_le_bytes(),
+            Ok(_) => {
+                res = Err(-5);
+                break;
+            }
             Err(e) => {
                 res = Err(e);
                 break;
@@ -2542,7 +2628,17 @@ fn gm200_pramin_read_bytes(
         }
         off += 4;
     }
-    let restore_res = gm200_pramin_select_checked(guard, saved);
+    let restore_res = if crate::gpu::pramin_verify_restore(
+        pci,
+        guard,
+        saved,
+        |g, w| g.write(0x1700, w).is_ok(),
+        |g| g.read(0x1700).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(-5)
+    };
     res?;
     restore_res?;
     Ok(())
@@ -4059,10 +4155,13 @@ fn gm200_boot_acr_and_fecs(
     }
     let fb_cfg0 = read_checked(guard, 0x10_0800)?;
     guard.write(0x41_88ac, fb_cfg0)?;
-    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): program 64 KiB big-page size (`bits 18:17 = 1`)
-    // in `NV_PGRAPH_PRI_GPCS_MMU_CTRL` (`0x4188b0`) to match Maxwell v1 PDB `BIG_PAGE_SIZE_64KB`.
-    let gpc_mmu_bs = read_checked(guard, 0x41_88b0)?;
-    guard.write(0x41_88b0, (gpc_mmu_bs & 0xfff9_ffff) | 0x0002_0000)?;
+    // `_nv033559rm` (`OBJGR+0xe88` in `grStateLoad`): mirror
+    // `NV_PFB_PRI_MMU_DEBUG_CTRL` (`0x100cc4[18:17]`) into
+    // `NV_PGRAPH_PRI_GPCS_MMU_DEBUG_CTRL` (`0x4188b0[18:17]`), which encodes
+    // the MMU debug buffer size (0=4K, 1=64K, 2=128K), NOT the big-page size.
+    let fb_dbg_ctrl = read_checked(guard, 0x10_0cc4)?;
+    let gpc_dbg_ctrl = read_checked(guard, 0x41_88b0)?;
+    guard.write(0x41_88b0, (gpc_dbg_ctrl & 0xfff9_ffff) | (fb_dbg_ctrl & 0x0006_0000))?;
     let fb_cfg1 = read_checked(guard, 0x10_0804)?;
     guard.write(0x41_833c, fb_cfg1)?;
     let raw_ltc = read_checked(guard, 0x12_006c)?;
@@ -5467,6 +5566,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             nv_rs_maxwell_devinit()
         })?;
     }
+
+    recover_pramin_window(pci, &mut guard)?;
 
     // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
