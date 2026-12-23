@@ -6926,9 +6926,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .and_then(|gpu_id| self.gpus.facts_mut(gpu_id))
             .is_some_and(|facts| {
                 facts.is_pre_gsp()
-                    && facts
-                        .display_fuse
-                        .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse))
+                    && (facts.gr_fs.is_none()
+                        || facts
+                            .display_fuse
+                            .is_none_or(|fuse| crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse)))
             })
     }
 
@@ -7813,6 +7814,34 @@ mod version_negotiation_tests {
             facts: None,
             opens: 0,
         }
+    }
+
+    #[test]
+    fn pre_gsp_attach_registers_retry_when_gr_floorsweeping_is_missing() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        let mut gpu = ga102_gpu();
+        gpu.card.pci_info.device_id = 0x17fd; // Tesla M40 (GM200)
+        gpu.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1203_d0a1,
+            0x17fd_10de,
+            0x1173_10de,
+            0xa1,
+        ));
+        gpu.facts.as_mut().unwrap().display_fuse =
+            Some(crate::rmapi::gpu::DisplayFuse { jtag: 0, fuse: 0 });
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        // The display fuse can already be valid while the GR attach registers have
+        // not been published. The first-open path must still retry the full snapshot.
+        assert!(node.gpu_needs_attach_registers(0));
+
+        node.gpus.facts_mut(0xb300).unwrap().gr_fs =
+            Some(crate::rmapi::gpu::GrFloorsweeping {
+                gpc_mask: 0x3f,
+                tpc_masks: [0x0f; 8],
+            });
+        assert!(!node.gpu_needs_attach_registers(0));
     }
 
     fn alloc_device(node: &mut ControlNode<0, 0>, owner: u64, client: u32) -> u32 {
