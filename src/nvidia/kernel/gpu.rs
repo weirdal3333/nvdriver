@@ -1949,6 +1949,20 @@ const EMPTY_RETAINED_GM200: RetainedGm200Slot = RetainedGm200Slot {
     saved: None,
 };
 
+/// Clear a module-lifetime recovery slot without copying the large saved-clock
+/// aggregate from static data. The kernel Rust object must not call memcpy.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(always)]
+fn clear_retained_gm200_slot(slot: &mut RetainedGm200Slot) {
+    slot.bdf_key = 0;
+    slot.owner_gen = 0;
+    slot.dsn = 0;
+    slot.silicon_uuid = None;
+    slot.boot0 = 0;
+    slot.module_pinned = false;
+    slot.saved = None;
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Debug))]
@@ -2189,7 +2203,7 @@ fn load_retained_gm200_clocks_verified_with_hooks(
                         && slot.silicon_uuid != verified_uuid);
                 if confirmed_replacement {
                     let was_pinned = slot.module_pinned;
-                    *slot = EMPTY_RETAINED_GM200;
+                    clear_retained_gm200_slot(slot);
                     RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
                     out = (Gm200LoadResult::None, was_pinned);
                 } else {
@@ -2238,7 +2252,7 @@ fn clear_retained_gm200_clocks_for_identity_with_hooks(
         for slot in slots.iter_mut() {
             if slot.bdf_key == key && slot.owner_gen == owner_gen {
                 was_pinned = slot.module_pinned;
-                *slot = EMPTY_RETAINED_GM200;
+                clear_retained_gm200_slot(slot);
                 RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
                 break;
             }
