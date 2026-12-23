@@ -1044,7 +1044,7 @@ impl PraminBar1Io<'_> {
             pci_write32_checked(self.pci, window, selected)?;
             let readback = read_pri32(self.pci, PRAMIN_WINDOW_REGISTER)?;
             if readback != selected {
-                return Err(NvStatus::INVALID_STATE);
+                return Err(NvStatus::INVALID_LOCK_STATE);
             }
             for (i, word) in words.enumerate() {
                 pci_write32_checked(self.pci, start + 4 * i as u64, word)?;
