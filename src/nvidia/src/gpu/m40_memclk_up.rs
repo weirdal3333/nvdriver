@@ -19,33 +19,32 @@
 //!   `0x10f6c0..=0x10f6fc`) matches `RECORDED_UP` verbatim.
 //!
 //! Safety limits:
-//! - Only `0` (off), `3004` (stock P0), and `3505` (owner-approved `+1000` ceiling) are accepted.
+//! - Only `0` (off) and `3004` (stock P0) are accepted by the live module parameter.
 //! - Balanced `Hold` (`GATE(1,0)`) .. `Release` (`GATE(0,0)`), six unicast `0x11{0..5}974`
 //!   polls (`mask=0xf, 500 us`), zero `0x10_a000..=0x10_afff` writes, trailing `END`.
 
 use super::m40_memclk_script::{encode, Error, Step};
 
-/// Supported Tesla M40 memory-clock targets (includes opt-in OC steps above `3505 MHz` for
-/// finding the M40 GDDR5 stability wall: `3525..=3650`).
+/// Tesla M40 memory-clock targets accepted by the live module parameter: off or stock P0.
+/// Historical OC variants remain in this source only for offline regression fixtures; the
+/// parameter parser below cannot select them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum M40MemclkTarget {
     Off,
     Stock3004,
+    #[cfg(test)]
     Oc3505,
+    #[cfg(test)]
     OcStep(u32),
 }
 
 impl M40MemclkTarget {
-    /// Parses the `gm200_memclk_mhz` module parameter. Accepts `{0, 3004, 3505}` plus explicit
-    /// OC wall-probe steps `{3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650,
-    /// 3676, 3700, 3762, 3800, 3847, 3900, 3933, 4000, 4018}`.
+    /// Parses the live module parameter. Only `0` (off) and `3004`
+    /// (advertised stock P0 maximum) are accepted; all higher values fail closed.
     pub const fn from_mhz(mhz: u32) -> Option<Self> {
         match mhz {
             0 => Some(Self::Off),
             3004 => Some(Self::Stock3004),
-            3505 => Some(Self::Oc3505),
-            3525 | 3540 | 3548 | 3557 | 3570 | 3580 | 3591 | 3600 | 3620 | 3650 | 3676 | 3700
-            | 3762 | 3800 | 3847 | 3900 | 3933 | 4000 | 4018 => Some(Self::OcStep(mhz)),
             _ => None,
         }
     }
@@ -54,7 +53,9 @@ impl M40MemclkTarget {
         match self {
             Self::Off => 0,
             Self::Stock3004 => 3004,
+            #[cfg(test)]
             Self::Oc3505 => 3505,
+            #[cfg(test)]
             Self::OcStep(m) => m,
         }
     }
@@ -67,28 +68,49 @@ impl M40MemclkTarget {
             // 27 MHz * (40 + (0x0ffe + 4096)/8192) / 7 * 19 = 3004.696 MHz
             Self::Stock3004 => (0x0ffe_1007, 0x0abf_0ffe, 0x0007_2801),
             // 27 MHz * (40 + (0x1000 + 4096)/8192) / 6 * 19 = 3505.500 MHz
+            #[cfg(test)]
             Self::Oc3505 => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
+            #[cfg(test)]
             Self::OcStep(3525) => (0x174c_1007, 0x120d_174c, 0x0006_2801),
+            #[cfg(test)]
             Self::OcStep(3540) => (0x1cea_1007, 0x17ab_1cea, 0x0006_2801),
+            #[cfg(test)]
             Self::OcStep(3548) => (0x1fff_1007, 0x1ac0_1fff, 0x0006_2801),
+            #[cfg(test)]
             Self::OcStep(3557) => (0x0346_1007, 0xfe07_0346, 0x0006_2901),
+            #[cfg(test)]
             Self::OcStep(3570) => (0x0824_1007, 0x02e5_0824, 0x0006_2901),
+            #[cfg(test)]
             Self::OcStep(3580) => (0x0be2_1007, 0x06a3_0be2, 0x0006_2901),
             // Exact integer N_eff = 42.0 (SDM = 0x1000, same clean SSD shape as 3505.5 MHz).
+            #[cfg(test)]
             Self::OcStep(3591) => (0x1000_1007, 0x0ac1_1000, 0x0006_2901),
+            #[cfg(test)]
             Self::OcStep(3600) => (0x135a_1007, 0x0e1b_135a, 0x0006_2901),
+            #[cfg(test)]
             Self::OcStep(3620) => (0x1ad8_1007, 0x1599_1ad8, 0x0006_2901),
+            #[cfg(test)]
             Self::OcStep(3650) => (0x061b_1007, 0x00dc_061b, 0x0006_2a01),
             // Exact integer N_eff = 43.0..47.0 steps (SDM = 0x1000) + round targets up to 4018.5 MHz.
+            #[cfg(test)]
             Self::OcStep(3676) => (0x1000_1007, 0x0ac1_1000, 0x0006_2a01),
+            #[cfg(test)]
             Self::OcStep(3700) => (0x18cc_1007, 0x138d_18cc, 0x0006_2a01),
+            #[cfg(test)]
             Self::OcStep(3762) => (0x1000_1007, 0x0ac1_1000, 0x0006_2b01),
+            #[cfg(test)]
             Self::OcStep(3800) => (0x1e39_1007, 0x18fa_1e39, 0x0006_2b01),
+            #[cfg(test)]
             Self::OcStep(3847) => (0x1000_1007, 0x0ac1_1000, 0x0006_2c01),
+            #[cfg(test)]
             Self::OcStep(3900) => (0x03a6_1007, 0xfe67_03a6, 0x0006_2d01),
+            #[cfg(test)]
             Self::OcStep(3933) => (0x1000_1007, 0x0ac1_1000, 0x0006_2d01),
+            #[cfg(test)]
             Self::OcStep(4000) => (0x0913_1007, 0x03d4_0913, 0x0006_2e01),
+            #[cfg(test)]
             Self::OcStep(4018) => (0x1000_1007, 0x0ac1_1000, 0x0006_2e01),
+            #[cfg(test)]
             Self::OcStep(_) => (0x1000_1007, 0x0ac1_1000, 0x0006_2801),
         }
     }
@@ -408,6 +430,7 @@ pub static DOWN_STEPS: [Step; DOWN_STEP_COUNT] = {
 };
 
 pub static UP_STEPS_3004: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Stock3004);
+#[cfg(test)]
 pub static UP_STEPS_3505: [Step; UP_STEP_COUNT] = build_up_steps(M40MemclkTarget::Oc3505);
 
 /// Encodes the `405 -> 3004 / 3505 / OcStep MHz` PMU sequencer script into `out`.
@@ -419,9 +442,11 @@ pub fn encode_up<'a>(
     let steps = match target {
         M40MemclkTarget::Off => return Err(Error::Unbalanced),
         M40MemclkTarget::Stock3004 => &UP_STEPS_3004,
+        #[cfg(test)]
         M40MemclkTarget::Oc3505 | M40MemclkTarget::OcStep(_) => &UP_STEPS_3505,
     };
     let len = encode(steps, read, out)?.len();
+    #[cfg(test)]
     if let M40MemclkTarget::OcStep(_) = target {
         let (ssd0, ssd1, coeff) = target.refmpll_triplet();
         let mut patched = 0u32;
@@ -846,20 +871,22 @@ mod tests {
         validate_script(down).unwrap();
         rpc::encode_inline(down, 0, &mut cmd).unwrap();
         assert_eq!(simulated_mclk_mhz(M40MemclkTarget::Off), 405);
-        assert_eq!(
-            M40MemclkTarget::from_mhz(3557),
-            Some(M40MemclkTarget::OcStep(3557))
-        );
-        assert_eq!(
-            M40MemclkTarget::from_mhz(3591),
-            Some(M40MemclkTarget::OcStep(3591))
-        );
-        assert_eq!(M40MemclkTarget::from_mhz(4100), None);
+        assert_eq!(M40MemclkTarget::from_mhz(3505), None);
+        for unsupported in [
+            3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676, 3700, 3762, 3800,
+            3847, 3900, 3933, 4000, 4018, 4100,
+        ] {
+            assert_eq!(
+                M40MemclkTarget::from_mhz(unsupported),
+                None,
+                "{unsupported} MHz must be rejected"
+            );
+        }
         for m in [
             3525u32, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676, 3700, 3762, 3800,
             3847, 3900, 3933, 4000, 4018,
         ] {
-            let t = M40MemclkTarget::from_mhz(m).unwrap();
+            let t = M40MemclkTarget::OcStep(m);
             let s = encode_up(t, &mut |_| Some(0), &mut words).unwrap();
             validate_script(s).unwrap();
             assert!((simulated_mclk_mhz(t) as i32 - m as i32).abs() <= 1);
@@ -1050,31 +1077,25 @@ mod tests {
         for sentinel in sentinels {
             let expected_up = sentinel | 0x0000_0020;
             let expected_down = sentinel & !0x0000_0020;
-            for m in [
-                3004u32, 3505, 3525, 3540, 3548, 3557, 3570, 3580, 3591, 3600, 3620, 3650, 3676,
-                3700, 3762, 3800, 3847, 3900, 3933, 4000, 4018,
-            ] {
-                let target = M40MemclkTarget::from_mhz(m).unwrap();
-                let enc = encode_up(
-                    target,
-                    &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
-                    &mut words,
-                )
-                .unwrap();
-                validate_script(enc).unwrap();
-                let hits: std::vec::Vec<usize> = enc
-                    .windows(2)
-                    .enumerate()
-                    .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
-                    .collect();
-                assert_eq!(hits.len(), 1, "up {m}: expected single encoded 0x10fd40");
-                let p = hits[0];
-                assert_eq!(enc[p + 1], expected_up, "up {m}: sentinel {sentinel:#010x}");
-                assert_eq!(enc[p - 2], 0x10_f69c);
-                assert_eq!(enc[p - 1], 0x0000_0000);
-                assert_eq!(enc[p + 2], 0x10_f824);
-                assert_eq!(enc[p + 3], 0x806f_ff84);
-            }
+            let enc = encode_up(
+                M40MemclkTarget::Stock3004,
+                &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
+                &mut words,
+            )
+            .unwrap();
+            validate_script(enc).unwrap();
+            let hits: std::vec::Vec<usize> = enc
+                .windows(2)
+                .enumerate()
+                .filter_map(|(i, w)| (w[0] == 0x10_fd40).then_some(i))
+                .collect();
+            assert_eq!(hits.len(), 1, "up3004: expected single encoded 0x10fd40");
+            let p = hits[0];
+            assert_eq!(enc[p + 1], expected_up, "up3004: sentinel {sentinel:#010x}");
+            assert_eq!(enc[p - 2], 0x10_f69c);
+            assert_eq!(enc[p - 1], 0x0000_0000);
+            assert_eq!(enc[p + 2], 0x10_f824);
+            assert_eq!(enc[p + 3], 0x806f_ff84);
             let enc_dn = encode_down(
                 &mut |r| Some(if r == 0x10_fd40 { sentinel } else { 0 }),
                 &mut words,
@@ -1117,7 +1138,7 @@ mod tests {
     fn mclk_tweak_profiles_patch_expected_words_and_keep_default_exact() {
         let mut base = [0u32; MAX_WORDS];
         let mut tw = [0u32; MAX_WORDS];
-        let t = M40MemclkTarget::from_mhz(3847).unwrap();
+        let t = M40MemclkTarget::OcStep(3847);
         let ref_s = encode_up(t, &mut |_| Some(0), &mut base).unwrap();
         let t0 = encode_up_with_tweak(t, 0, &mut |_| Some(0), &mut tw).unwrap();
         assert_eq!(ref_s, t0);
@@ -1209,7 +1230,7 @@ mod tests {
         let mut tw = [0u32; MAX_WORDS];
         let has = |s: &[u32], r: u32, v: u32| s.windows(2).any(|w| w[0] == r && w[1] == v);
         // 3800 MHz has a fractional SDM (0x1e39): zero spread must keep SDM, not force 0x1000.
-        let t = M40MemclkTarget::from_mhz(3800).unwrap();
+        let t = M40MemclkTarget::OcStep(3800);
         for tweak in [5, 6] {
             let s = encode_up_with_tweak(t, tweak, &mut |_| Some(0), &mut tw).unwrap();
             validate_script(s).unwrap();
@@ -1218,7 +1239,7 @@ mod tests {
             assert!(!has(s, 0x13_2034, 0x1000_1000), "tweak={tweak}");
         }
         // Negative-SSC_MIN fractional target (0xfe07_0346 stock) and the integer 3505 target.
-        let t = M40MemclkTarget::from_mhz(3557).unwrap();
+        let t = M40MemclkTarget::OcStep(3557);
         let s = encode_up_with_tweak(t, 5, &mut |_| Some(0), &mut tw).unwrap();
         assert!(has(s, 0x13_2034, 0x0346_0346));
         let s =
