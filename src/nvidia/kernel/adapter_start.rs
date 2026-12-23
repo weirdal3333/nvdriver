@@ -5104,6 +5104,10 @@ fn gm200_m40_governor_tick(
         m40_memclk_governor::M40MemclkAction,
         m40_memclk_up::M40MemclkTarget,
     };
+    // A possibly-held DRAM GATE means no further clock policy reads or writes are safe.
+    if governors.mem_gate_uncertain {
+        return;
+    }
     let (busy, thermal_safe) = match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => gm200_m40_read_activity_and_thermal(&mut guard),
         Err(_) => (None, false),
@@ -5991,17 +5995,25 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            let m40_gate_uncertain = gm200_m40_governors
+                .as_ref()
+                .is_some_and(|governors| governors.mem_gate_uncertain);
             let mut restore_err = if profile.id == ChipId::Gm200 {
-                let restore_err = restore_gm200_runtime_clocks(lease);
-                // Refresh clock telemetry only after the register guard is released.
-                crate::rmapi_node::update_live_telemetry(
-                    pci,
-                    sample_gm200_mclk_override(lease, true),
-                    None,
-                    None,
-                    None,
-                );
-                restore_err
+                if m40_gate_uncertain {
+                    // Do not touch BAR0 while a PMU memory script may still hold DRAM GATE.
+                    Some(-16)
+                } else {
+                    let restore_err = restore_gm200_runtime_clocks(lease);
+                    // Refresh clock telemetry only after the register guard is released.
+                    crate::rmapi_node::update_live_telemetry(
+                        pci,
+                        sample_gm200_mclk_override(lease, true),
+                        None,
+                        None,
+                        None,
+                    );
+                    restore_err
+                }
             } else {
                 None
             };
