@@ -60,6 +60,27 @@ static char *pci_target = "*";
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
 
+/* GM200 core-clock control is explicit opt-in. Direct CPU REFMPLL/MCLK control is
+ * never enabled for Tesla M40; its memory clock must use the signed PMU path. */
+static unsigned int gm200_core_clock;
+static unsigned int gm200_gpc_khz;
+module_param(gm200_core_clock, uint, 0444);
+MODULE_PARM_DESC(gm200_core_clock,
+                 "GM200 clock mode: 0=off (default), 1=OneSrc-only, 2=VBIOS/voltage-checked GPCPLL (requires gm200_gpc_khz on M40); 3=legacy direct MCLK (refused on M40)");
+module_param(gm200_gpc_khz, uint, 0444);
+MODULE_PARM_DESC(gm200_gpc_khz,
+                 "Requested GM200 GPC clock in 1x kHz for gm200_core_clock=2; Tesla M40 requires an explicit target (for example 810000)");
+
+unsigned int nv_rs_gm200_core_clock_mode(void)
+{
+    return gm200_core_clock <= 3u ? gm200_core_clock : 0u;
+}
+
+unsigned int nv_rs_gm200_gpc_khz(void)
+{
+    return gm200_gpc_khz;
+}
+
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 {
     size_t bdf_len;
