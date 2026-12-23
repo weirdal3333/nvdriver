@@ -163,7 +163,8 @@ def ensure_repo_labels(repo: str, wanted: set[str], existing: set[str]) -> set[s
             refreshed = repo_labels(repo)
             if name not in refreshed:
                 raise
-            existing.update(refreshed)
+            # Only record the label this iteration was creating; do not import
+            # unrelated repository labels into the caller's managed-label set.
         existing.add(name)
     return existing
 
