@@ -5294,18 +5294,7 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
             },
         ) {
             if saved.needs_restore() {
-                if !g.retain_gm200_clocks(saved) {
-                    let mut retry = saved;
-                    if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
-                        g,
-                        &mut retry,
-                        |us| unsafe { nv_rs_os_busy_us(us) },
-                    ).is_err() {
-                        let _ = g.retain_gm200_clocks(retry);
-                        return false;
-                    }
-                    g.clear_retained_gm200_clocks();
-                }
+                g.retain_gm200_clocks(saved);
             } else {
                 g.clear_retained_gm200_clocks();
             }
@@ -6088,7 +6077,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                         } else {
                             gm200_memclk_restore_failed = true;
-                            governors.mem_restore_failed = true;
                             unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, (-16i32) as u32) };
                         }
                     }
