@@ -16407,13 +16407,23 @@ impl Engine for LiveEngine {
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         };
+        if self.arch_mode.is_maxwell() {
+            // Do not publish either buffer until both pages are initialized and posted
+            // PRAMIN writes have drained. On failure keep allocations consumed rather
+            // than returning potentially dirty pages to the free pool.
+            self.pramin_zero_checked(b0, 0x1000)?;
+            self.pramin_zero_checked(b1, 0x1000)?;
+            self.flush_bus_checked()?;
+        } else {
+            self.pramin_zero(b0, 0x1000);
+            self.pramin_zero(b1, 0x1000);
+            self.flush_bus();
+        }
         if self.raw_method_bufs.push((group, [b0, b1])).is_none() {
             self.release_block(b1);
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         }
-        self.pramin_zero(b0, 0x1000);
-        self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
     }
 
@@ -16470,8 +16480,14 @@ impl Engine for LiveEngine {
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
         let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
-        self.pramin_zero(addr, 0x1000);
-        self.flush_bus();
+        if self.arch_mode.is_maxwell() {
+            // Instance memory is consumed by PFIFO only after the checked zero and flush.
+            self.pramin_zero_checked(addr, 0x1000)?;
+            self.flush_bus_checked()?;
+        } else {
+            self.pramin_zero(addr, 0x1000);
+            self.flush_bus();
+        }
         Ok(Instance {
             address: addr,
             aperture: Aperture::Video,
