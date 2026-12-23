@@ -64,12 +64,32 @@ MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [d
  * never enabled for Tesla M40; its memory clock must use the signed PMU path. */
 static unsigned int gm200_core_clock;
 static unsigned int gm200_gpc_khz;
+static bool gm200_core_clock_auto;
+static unsigned int gm200_core_clock_idle_ms = 2000;
+static bool gm200_memclk_auto;
+static unsigned int gm200_memclk_mhz;
+static unsigned int gm200_memclk_idle_ms = 2000;
 module_param(gm200_core_clock, uint, 0444);
 MODULE_PARM_DESC(gm200_core_clock,
                  "GM200 clock mode: 0=off (default), 1=OneSrc-only, 2=VBIOS/voltage-checked GPCPLL (requires gm200_gpc_khz on M40); 3=legacy direct MCLK (refused on M40)");
 module_param(gm200_gpc_khz, uint, 0444);
 MODULE_PARM_DESC(gm200_gpc_khz,
-                 "Requested GM200 GPC clock in 1x kHz for gm200_core_clock=2; Tesla M40 requires an explicit target (for example 810000)");
+                 "Requested GM200 GPC clock in 1x kHz for gm200_core_clock=2; Tesla M40 VBIOS ceiling is normally 1112000");
+module_param(gm200_core_clock_auto, bool, 0444);
+MODULE_PARM_DESC(gm200_core_clock_auto,
+                 "Tesla M40 load/idle core-clock governor; requires gm200_core_clock=2 and gm200_gpc_khz");
+module_param(gm200_core_clock_idle_ms, uint, 0444);
+MODULE_PARM_DESC(gm200_core_clock_idle_ms,
+                 "Continuous idle time before Tesla M40 core downshift (500..30000 ms; default 2000)");
+module_param(gm200_memclk_auto, bool, 0444);
+MODULE_PARM_DESC(gm200_memclk_auto,
+                 "Tesla M40 PMU memory-clock load/idle governor; requires gm200_memclk_mhz");
+module_param(gm200_memclk_mhz, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_mhz,
+                 "Tesla M40 PMU memory-clock target MHz: 0=off, 3004=stock P0, 3505=owner-approved OC, 3525..4018=experimental wall-probe steps");
+module_param(gm200_memclk_idle_ms, uint, 0444);
+MODULE_PARM_DESC(gm200_memclk_idle_ms,
+                 "Continuous idle time before Tesla M40 memory downshift (500..30000 ms; default 2000)");
 
 unsigned int nv_rs_gm200_core_clock_mode(void)
 {
@@ -79,6 +99,31 @@ unsigned int nv_rs_gm200_core_clock_mode(void)
 unsigned int nv_rs_gm200_gpc_khz(void)
 {
     return gm200_gpc_khz;
+}
+
+bool nv_rs_gm200_core_clock_auto(void)
+{
+    return gm200_core_clock_auto;
+}
+
+unsigned int nv_rs_gm200_core_clock_idle_ms(void)
+{
+    return gm200_core_clock_idle_ms;
+}
+
+bool nv_rs_gm200_memclk_auto(void)
+{
+    return gm200_memclk_auto;
+}
+
+unsigned int nv_rs_gm200_memclk_mhz(void)
+{
+    return gm200_memclk_mhz;
+}
+
+unsigned int nv_rs_gm200_memclk_idle_ms(void)
+{
+    return gm200_memclk_idle_ms;
 }
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
