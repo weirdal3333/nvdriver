@@ -1008,6 +1008,44 @@ fn finish_stage_teardown(
 }
 
 #[inline(never)]
+fn bar2_default_us(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    unsafe {
+        device_software::with(lease, guard, |mut view| {
+            view.with_timeout_data(|data| data.default_us)
+        })
+    }
+    .map_err(|error| error.kernel)?
+    .map_err(|_| -95)
+}
+
+#[inline(never)]
+fn bar2_run_and_verify(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    default_us: u32,
+    window: &mut pramin::Window,
+    plan: &bar2_setup::Plan,
+) -> Result<(), bar2_setup::Error> {
+    let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
+    let mut io = Bar2Io {
+        registers: guard,
+        default_us,
+        deadline_ns: 0,
+    };
+    let outcome = bar2_setup_run(pci, &mut io, window, plan);
+    if let Err(error) = outcome {
+        note(NOTE_BAR2_STAGE, bar2_error_code(error));
+    }
+    if let Ok(block) = bar2_setup::Io::read32(&mut io, 0x1714) {
+        note(NOTE_BAR2_BLOCK, block);
+    }
+    if outcome.is_ok() {
+        bar2_diag_verify(pci, &mut io, window, plan);
+    }
+    outcome
+}
+
+#[inline(never)]
 fn bar2_bringup(
     lease: &GpuLease,
     guard: &mut LockedGpuRegisters,
@@ -1017,13 +1055,7 @@ fn bar2_bringup(
 ) -> Result<Option<placement::InternalHeap<4>>, i32> {
     let pci = guard.pci_token();
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
-    let default_us = unsafe {
-        device_software::with(lease, guard, |mut view| {
-            view.with_timeout_data(|data| data.default_us)
-        })
-    }
-    .map_err(|error| error.kernel)?
-    .map_err(|_| -95)?;
+    let default_us = bar2_default_us(lease, guard)?;
     let computed = compute_placement(guard, verified_display)?;
     let saved_window = guard.read(PRAMIN_WINDOW_REGISTER)?;
     let inputs = bar2_setup::Inputs {
@@ -1055,21 +1087,7 @@ fn bar2_bringup(
         return Err(mapped);
     }
     let mut window = pramin::Window::new();
-    let mut io = Bar2Io {
-        registers: guard,
-        default_us,
-        deadline_ns: 0,
-    };
-    let outcome = bar2_setup_run(pci, &mut io, &mut window, &plan);
-    if let Err(error) = outcome {
-        note(NOTE_BAR2_STAGE, bar2_error_code(error));
-    }
-    if let Ok(block) = bar2_setup::Io::read32(&mut io, 0x1714) {
-        note(NOTE_BAR2_BLOCK, block);
-    }
-    if outcome.is_ok() {
-        bar2_diag_verify(pci, &mut io, &mut window, &plan);
-    }
+    let outcome = bar2_run_and_verify(pci, guard, default_us, &mut window, &plan);
     let runtime_retirement = match (upper, &outcome) {
         (Some(upper), Ok(())) => {
             upper.runtime_retirement = upper_levels(lease, guard, &plan, &computed, upper);
