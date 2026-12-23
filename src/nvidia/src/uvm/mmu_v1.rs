@@ -12,6 +12,27 @@ pub const PAGE_4K: u64 = 1 << 12;
 pub const PAGE_64K: u64 = 1 << 16;
 pub const PAGE_128K: u64 = 1 << 17;
 pub const NUM_VA_BITS: u32 = 40;
+/// Physical address width limits for Maxwell MMU v1 PTEs (`uvm_maxwell_mmu.c:213-287`,
+/// matching the PFN masks in [`make_pte_kind`] and [`make_pte_sys_non_coherent_kind`]).
+pub const SYS_PHYS_BITS: u32 = 40;
+pub const VID_PHYS_BITS: u32 = 37;
+
+/// Returns whether `phys` fits without truncation in an MMU v1 PTE for `aperture`.
+#[inline]
+pub const fn phys_fits(aperture: Aperture, phys: u64) -> bool {
+    match aperture {
+        Aperture::SystemCoherent => (phys >> SYS_PHYS_BITS) == 0,
+        Aperture::Video | Aperture::Peer(_) => (phys >> VID_PHYS_BITS) == 0,
+    }
+}
+
+/// Returns whether `phys` fits without truncation in an MMU v1 non-coherent sysmem PTE.
+#[inline]
+pub const fn sys_non_coherent_phys_fits(phys: u64) -> bool {
+    (phys >> SYS_PHYS_BITS) == 0
+}
+
+
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
@@ -103,6 +124,38 @@ pub const fn va_indices_4k(va: u64, big_128k: bool) -> (u16, u16) {
     } else {
         (((va >> 26) & 0x3fff) as u16, ((va >> 12) & 0x3fff) as u16)
     }
+}
+
+/// Number of 64 KiB (or 128 KiB) big-page PTEs per Maxwell MMU v1 big-page table (`1024 * 8 B = 8 KiB`).
+#[inline]
+pub const fn big_pt_slots() -> usize {
+    1 << 10
+}
+
+/// Size in bytes of a Maxwell MMU v1 big-page table (`8 KiB` in both 64 KiB and 128 KiB modes).
+#[inline]
+pub const fn big_pt_bytes() -> u32 {
+    (big_pt_slots() * 8) as u32
+}
+
+/// Returns `(pde_idx, pte_idx)` for a 64 KiB (when `!big_128k`) or 128 KiB big-page VA.
+#[inline]
+pub const fn va_indices_big(va: u64, big_128k: bool) -> (u16, u16) {
+    if big_128k {
+        (((va >> 27) & 0x1fff) as u16, ((va >> 17) & 0x3ff) as u16)
+    } else {
+        (((va >> 26) & 0x3fff) as u16, ((va >> 16) & 0x3ff) as u16)
+    }
+}
+
+/// Derives the `page`-th (`0..16`) 4 KiB Maxwell MMU v1 PTE inside a 64 KiB big PTE.
+///
+/// Both sysmem and vidmem/peer PTEs place `phys >> 12` starting at bit `4`, so for a
+/// 64 KiB-aligned base PTE, OR-ing `(page & 0xf) << 4` adds `page * 0x1000` while preserving
+/// valid/privilege/aperture/peer/read-only/volatile/kind bits.
+#[inline]
+pub const fn split_64k_pte(pte_64k: u64, page: usize) -> u64 {
+    pte_64k | (((page as u64) & 0xf) << 4)
 }
 
 /// Exact `make_pde_maxwell` (`uvm_maxwell_mmu.c:64-124`).
@@ -268,6 +321,59 @@ mod tests {
         assert_eq!(small_pt_slots(true), 32768);
         assert_eq!(pdb_bytes(true), 64 * 1024);
         assert_eq!(small_pt_bytes(true), 256 * 1024);
+        assert_eq!(big_pt_slots(), 1024);
+        assert_eq!(big_pt_bytes(), 8 * 1024);
+        assert_eq!(
+            va_indices_big(va, false),
+            (0x3c00, 0x0100)
+        );
+        assert_eq!(
+            va_indices_big(0x0000_00f0_03ff_0000, false),
+            (0x3c00, 0x03ff)
+        );
+        assert_eq!(va_indices_big(va, true), (0x1e00, 0x0080));
+
+        let big_vid = make_pte_kind(
+            Aperture::Video,
+            0x0_7fdf_0000,
+            Protection::ReadWrite,
+            true,
+            PTE_KIND_GENERIC_16BX2,
+        );
+        for sub in 0..16usize {
+            let expected = make_pte_kind(
+                Aperture::Video,
+                0x0_7fdf_0000 + (sub as u64) * PAGE_4K,
+                Protection::ReadWrite,
+                true,
+                PTE_KIND_GENERIC_16BX2,
+            );
+            assert_eq!(split_64k_pte(big_vid, sub), expected);
+        }
+        let big_peer = make_pte(
+            Aperture::Peer(5),
+            0x0_8000_0000,
+            Protection::ReadOnly,
+            true,
+        );
+        assert_eq!(
+            split_64k_pte(big_peer, 15),
+            make_pte(
+                Aperture::Peer(5),
+                0x0_8000_f000,
+                Protection::ReadOnly,
+                true,
+            )
+        );
+
+        assert!(phys_fits(Aperture::SystemCoherent, (1u64 << 40) - PAGE_4K));
+        assert!(!phys_fits(Aperture::SystemCoherent, 1u64 << 40));
+        assert!(sys_non_coherent_phys_fits((1u64 << 40) - PAGE_4K));
+        assert!(!sys_non_coherent_phys_fits(1u64 << 40));
+        assert!(phys_fits(Aperture::Video, (1u64 << 37) - PAGE_4K));
+        assert!(!phys_fits(Aperture::Video, 1u64 << 37));
+        assert!(phys_fits(Aperture::Peer(0), (1u64 << 37) - PAGE_4K));
+        assert!(!phys_fits(Aperture::Peer(0), 1u64 << 37));
 
         let va = 0x0000_00f0_0100_6000u64;
         assert_eq!(va_indices_4k(va, false), (0x3c00, 0x1006));
