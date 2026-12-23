@@ -319,6 +319,7 @@ mod tests {
         assert_eq!(small_pt_slots(true), 32768);
         assert_eq!(pdb_bytes(true), 64 * 1024);
         assert_eq!(small_pt_bytes(true), 256 * 1024);
+        let va = 0x0000_00f0_0100_6000u64;
         assert_eq!(big_pt_slots(), 1024);
         assert_eq!(big_pt_bytes(), 8 * 1024);
         assert_eq!(va_indices_big(va, false), (0x3c00, 0x0100));
@@ -360,7 +361,6 @@ mod tests {
         assert!(phys_fits(Aperture::Peer(0), (1u64 << 37) - PAGE_4K));
         assert!(!phys_fits(Aperture::Peer(0), 1u64 << 37));
 
-        let va = 0x0000_00f0_0100_6000u64;
         assert_eq!(va_indices_4k(va, false), (0x3c00, 0x1006));
         assert_eq!(va_indices_4k(va, true), (0x1e00, 0x1006));
 
