@@ -878,16 +878,19 @@ pub(crate) fn pramin_set_dirty(pci: *mut c_void, dirty: bool) {
 }
 
 pub(crate) fn pramin_try_lock(pci: *mut c_void) -> Option<PraminLockGuard> {
+    if pci.is_null() {
+        return None;
+    }
     #[cfg(not(test))]
     {
-        if !pci.is_null() && !unsafe { nv_rs_pci_pramin_lock_checked(pci) } {
+        if !unsafe { nv_rs_pci_pramin_lock_checked(pci) } {
             return None;
         }
         Some(PraminLockGuard { pci })
     }
     #[cfg(test)]
     {
-        if !pci.is_null() && !pramin_dirty_mock::lock_checked(pci) {
+        if !pramin_dirty_mock::lock_checked(pci) {
             return None;
         }
         Some(PraminLockGuard {})
@@ -919,6 +922,9 @@ pub(crate) fn pramin_recover_window<C>(
     write: impl FnOnce(&mut C, u32) -> bool,
     read: impl FnOnce(&mut C) -> Option<u32>,
 ) -> bool {
+    if pci.is_null() {
+        return false;
+    }
     #[cfg(not(test))]
     let _guard = {
         if !pci.is_null() {
@@ -951,13 +957,25 @@ pub(crate) fn pramin_recover_if_dirty<C>(
     write: impl FnOnce(&mut C, u32) -> bool,
     read: impl FnOnce(&mut C) -> Option<u32>,
 ) -> bool {
-    !pramin_is_dirty(pci) || pramin_recover_window(pci, ctx, 0, write, read)
+    !pci.is_null() && (!pramin_is_dirty(pci) || pramin_recover_window(pci, ctx, 0, write, read))
 }
 
 #[cfg(test)]
 mod pramin_recovery_tests {
     use super::{pramin_is_dirty, pramin_recover_if_dirty, pramin_set_dirty, pramin_try_lock, pramin_verify_restore};
     use core::ffi::c_void;
+
+    #[test]
+    fn null_pci_never_creates_a_fake_pramin_lock_or_recovery() {
+        assert!(pramin_try_lock(core::ptr::null_mut()).is_none());
+        let mut window = 0u32;
+        assert!(!pramin_recover_if_dirty(
+            core::ptr::null_mut(),
+            &mut window,
+            |w, v| { *w = v; true },
+            |w| Some(*w),
+        ));
+    }
 
     #[test]
     fn next_open_recovers_a_dirty_window_only_after_a_verified_write() {
