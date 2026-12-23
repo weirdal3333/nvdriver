@@ -1533,18 +1533,36 @@ pub(crate) unsafe fn configure_headless_maxwell_bar1(
         return Err(-19);
     }
     unsafe {
-        if let Some(slot) = slot_for_gpu_mut(gpu_id) {
-            return if slot.pci == pci && slot.rt.bar1_bound {
-                Ok(())
-            } else {
-                Err(-16)
+        let slot = if let Some(slot) = slot_for_gpu_mut(gpu_id) {
+            if slot.rt.bar1_bound {
+                return if slot.pci == pci && slot.bar1_identity_bytes != 0 {
+                    Ok(())
+                } else {
+                    Err(-16)
+                };
+            }
+            // configure_pre_gsp_display can leave an owner-only tombstone after a clean
+            // BAR1 setup failure. Reclaim it only when no PCI lease, EVO runtime, channel,
+            // or uncertain teardown remains.
+            if !slot.pci.is_null()
+                || slot.rt.active
+                || slot.rt.has_any_channel()
+                || slot.quiesce_pending
+            {
+                return Err(-16);
+            }
+            slot
+        } else {
+            let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
+                return Err(-12);
             };
-        }
-        let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
-            return Err(-12);
+            if slot.in_use() {
+                return Err(-16);
+            }
+            slot
         };
-        if slot.in_use() || !nv_rs_pci_get(pci) {
-            return Err(if slot.in_use() { -16 } else { -19 });
+        if !nv_rs_pci_get(pci) {
+            return Err(-19);
         }
         slot.pci = pci;
         slot.topo.reset();
