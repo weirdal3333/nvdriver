@@ -10895,7 +10895,14 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
+            if profile.id.is_maxwell() {
+                if let Err(st) = self.pramin_zero_checked(dummy, 0x1000) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0075, st.0 as u32) };
+                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
@@ -12651,7 +12658,10 @@ impl LiveEngine {
     }
 
     fn available(&self) -> bool {
-        !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
+        !self.active
+            && !self.runtime_bar1_reserved
+            && !self.has_retirement_work()
+            && !crate::gpu::pramin_is_dirty(self.pci)
     }
 
     fn has_retirement_work(&self) -> bool {
@@ -13908,6 +13918,30 @@ impl LiveEngine {
         result
     }
 
+    /// Aborts a Maxwell legacy activation before the engine is published. A failed
+    /// PRAMIN restore keeps the PCI identity attached so `available()` quarantines
+    /// this slot until the shared PRAMIN recovery path clears the dirty latch.
+    fn abort_maxwell_legacy_activation(
+        &mut self,
+        initial_cursor: u64,
+        error: i32,
+    ) -> Result<(), i32> {
+        self.active = false;
+        self.vram_cursor = initial_cursor;
+        self.dummy_page = 0;
+        self.gr_ctx_vram = 0;
+        for rl in 0..MAX_RUNLISTS {
+            self.runlist_bufs[rl] = [0; 2];
+            self.runlist_flip[rl] = 0;
+            self.runlist_pending[rl] = [false; 2];
+        }
+        if !crate::gpu::pramin_is_dirty(self.pci) {
+            self.pci = core::ptr::null_mut();
+            self.gpu_id = 0;
+        }
+        Err(error)
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -13950,6 +13984,12 @@ impl LiveEngine {
         self.vram_cursor_init = cursor;
         self.vram_arena_top = cursor;
         self.free_blocks.clear_and_free();
+        if profile.id.is_maxwell() && crate::gpu::pramin_is_dirty(pci) {
+            self.active = false;
+            // Retain the PCI identity and GPU ID: the pool must not recycle this
+            // engine slot until the common adapter-start recovery clears PRAMIN.
+            return Err(-16);
+        }
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
@@ -14067,7 +14107,14 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
-            self.pramin_zero(ctx_vram, main_sz);
+            if profile.id.is_maxwell() {
+                if let Err(st) = self.pramin_zero_checked(ctx_vram, main_sz) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0076, st.0 as u32) };
+                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
+                }
+            } else {
+                self.pramin_zero(ctx_vram, main_sz);
+            }
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
