@@ -1016,10 +1016,12 @@ impl PraminBar1Io<'_> {
                 |(), value| pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), value).is_ok(),
                 |()| read_pri32(self.pci, PRAMIN_WINDOW_REGISTER).ok(),
             );
-            *self.saved_window = None;
             if !restored {
+                // Keep the original selector so a later recovery attempt can
+                // retry restoration after the shared dirty latch is cleared.
                 return Err(NvStatus::INVALID_LOCK_STATE);
             }
+            *self.saved_window = None;
         }
         Ok(())
     }

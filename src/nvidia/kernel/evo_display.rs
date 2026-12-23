@@ -702,6 +702,9 @@ pub(crate) fn map_maxwell_bar1_userd(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(None);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
         let mut cur_win = u32::MAX;
         let mut wrote_any_pte = false;
