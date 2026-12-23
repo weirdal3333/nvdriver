@@ -531,7 +531,7 @@ fn run_encoded_script(
     }
 }
 
-/// Switches Tesla M40 memory clock from `405` to `3004` or `3505 MHz` via the running GM200 PMU.
+/// Switches Tesla M40 memory clock from `405` to the advertised stock P0 `3004 MHz` via the running GM200 PMU.
 #[inline(never)]
 pub(crate) fn run_memclk_up(
     guard: &mut LockedGpuRegisters,
