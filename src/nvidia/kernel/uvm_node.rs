@@ -3485,15 +3485,21 @@ fn map_peer_bar1(
     };
     let mut cur = 0u64;
     while cur < length {
+        let Some(addr) = bus.checked_add(cur) else {
+            return Err((cur, status::INVALID_ARGUMENT));
+        };
+        if tree.v1 && !mmu_v1::sys_non_coherent_phys_fits(addr) {
+            return Err((cur, status::INVALID_ARGUMENT));
+        }
         if !tree.v1
             && (base + cur) & (PAGE_2M - 1) == 0
-            && (bus + cur) & (PAGE_2M - 1) == 0
+            && addr & (PAGE_2M - 1) == 0
             && length - cur >= PAGE_2M
         {
             // Peer BAR1 is PCIe MMIO: use SYSTEM_NON_COHERENT_MEMORY (aperture=3) so SM reads
             // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
             let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-                bus + cur,
+                addr,
                 p,
                 false,
                 mmu_v2::PTE_KIND_PITCH,
@@ -3508,7 +3514,7 @@ fn map_peer_bar1(
             }
         }
         let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-            bus + cur,
+            addr,
             p,
             false,
             mmu_v2::PTE_KIND_PITCH,
@@ -3525,6 +3531,30 @@ fn map_peer_bar1(
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
+/// Returns whether `[base, base + length)` overlaps one of the GPU's fixed global GR
+/// context-buffer VA intervals (or the requested range overflows).
+fn overlaps_global_ctx_buffers(
+    base: u64,
+    length: u64,
+    globals: &[(u64, u64, u64); 3],
+) -> bool {
+    if length == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(length) else {
+        return true;
+    };
+    globals.iter().any(|&(g_va, _g_phys, g_size)| {
+        if g_va == 0 || g_size == 0 {
+            return false;
+        }
+        let Some(g_end) = g_va.checked_add(g_size) else {
+            return true;
+        };
+        base < g_end && end > g_va
+    })
+}
+
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
@@ -4428,6 +4458,12 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+        }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
@@ -4548,6 +4584,34 @@ impl Backend for KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
+                            if tree.v1
+                                && !tree.v1_big_128k
+                                && (va & (PAGE_64K - 1)) == 0
+                                && (phys & (PAGE_64K - 1)) == 0
+                                && (seg_len - seg_off) >= PAGE_64K
+                            {
+                                let remain_64k = ((seg_len - seg_off) / PAGE_64K) as usize;
+                                let (written_64k, err_64k) = map_vram_64k_run_v1(
+                                    tree,
+                                    va,
+                                    phys,
+                                    remain_64k,
+                                    is_peer_vram,
+                                    pid,
+                                    prot,
+                                    cached,
+                                    kind,
+                                );
+                                let chunk_bytes = (written_64k as u64) * PAGE_64K;
+                                seg_off += chunk_bytes;
+                                mapped_bytes = mapped_bytes.saturating_add(chunk_bytes);
+                                if let Some(st) = err_64k {
+                                    return Err(st);
+                                }
+                                if written_64k > 0 {
+                                    continue;
+                                }
+                            }
                             if !tree.v1
                                 && (va & (PAGE_2M - 1)) == 0
                                 && (phys & (PAGE_2M - 1)) == 0
@@ -5191,6 +5255,12 @@ impl Backend for KernelUvmBackend {
         }
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
+        }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
         }
         let pages = length / PAGE_4K;
         for i in 0..pages {
@@ -12432,6 +12502,26 @@ mod tests {
             return 0;
         };
         tree.read64(pt, u32::from(pte_idx) * 8).unwrap_or(0)
+    }
+
+    #[test]
+    fn maxwell_global_context_buffer_overlap_is_rejected() {
+        let globals = [
+            (0x0000_00f0_0000_6000, 0x1000_0000, 0x2000),
+            (0x0000_00f0_0020_0000, 0x1001_0000, 0x2_0000),
+            (0x0000_00f0_0100_0000, 0, 0),
+        ];
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_0000, 0x1_0000, &globals));
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_7000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_5000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_8000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0100_0000, PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(u64::MAX - PAGE_4K + 1, 2 * PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(
+            0x2000_0000,
+            PAGE_4K,
+            &[(u64::MAX - PAGE_4K + 1, 0x1000, 2 * PAGE_4K), (0, 0, 0), (0, 0, 0)],
+        ));
     }
 
     #[test]
