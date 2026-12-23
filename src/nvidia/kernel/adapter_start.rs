@@ -1007,7 +1007,6 @@ fn finish_stage_teardown(
     teardown_result
 }
 
-
 #[inline(never)]
 fn make_bar2_plan(
     pci: *mut core::ffi::c_void,
