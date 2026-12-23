@@ -814,6 +814,9 @@ impl LockedGpuRegisters {
     pub(crate) fn pci_token(&self) -> *mut c_void {
         self.registers.gpu.pci_token()
     }
+    pub(crate) fn pci_device_id(&self) -> u16 {
+        self.registers.gpu.pci_device_id()
+    }
     pub(crate) fn devinit_progress(&self) -> &Cell<DevinitProgress> {
         unsafe { &(*self.registers.gpu.raw.as_ptr()).devinit_progress }
     }
