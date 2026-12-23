@@ -984,7 +984,13 @@ impl LockedGpuRegisters {
                 nv_rs_pci_dsn((*gpu).pci.as_ptr())
             };
             let silicon_uuid = read_or_cached_gv100_silicon_uuid(gpu);
-            match load_retained_gm200_clocks_verified(id, dsn, silicon_uuid, (*gpu).boot.boot0) {
+            match load_retained_gm200_clocks_verified(
+                id,
+                dsn,
+                silicon_uuid,
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+            ) {
                 Gm200LoadResult::Matched(saved) => {
                     (*gpu).retained_gm200_clocks.set(Some(saved));
                     Ok(Some(saved))
@@ -1007,7 +1013,13 @@ impl LockedGpuRegisters {
                 nv_rs_pci_dsn((*gpu).pci.as_ptr())
             };
             let silicon_uuid = read_or_cached_gv100_silicon_uuid(gpu);
-            reserve_gm200_clocks_for_identity(id, dsn, silicon_uuid, (*gpu).boot.boot0)
+            reserve_gm200_clocks_for_identity(
+                id,
+                dsn,
+                silicon_uuid,
+                (*gpu).boot.boot0,
+                (*gpu).gv100_owner_gen,
+            )
         }
     }
     #[cfg(not(nv_rs_edu_guest))]
@@ -1033,6 +1045,7 @@ impl LockedGpuRegisters {
                     silicon_uuid,
                     (*gpu).boot.boot0,
                     saved,
+                    (*gpu).gv100_owner_gen,
                 );
             }
         }
@@ -1043,7 +1056,7 @@ impl LockedGpuRegisters {
             let gpu = self.registers.gpu.raw.as_ptr();
             (*gpu).retained_gm200_clocks.set(None);
             if let Some(id) = (*gpu).pci_identity {
-                clear_retained_gm200_clocks_for_identity(id);
+                clear_retained_gm200_clocks_for_identity(id, (*gpu).gv100_owner_gen);
             }
         }
     }
@@ -1346,6 +1359,7 @@ impl KernelGpu {
                         silicon_uuid,
                         self.boot.boot0,
                         pending_gm200,
+                        self.gv100_owner_gen,
                     ),
                     None => false,
                 };
@@ -1527,7 +1541,7 @@ pub unsafe extern "C" fn nv_rs_gpu_set_probe_identity(
         if has_any_retained_gm200_clocks() {
             let silicon_uuid = read_or_cached_gv100_silicon_uuid(storage);
             if let Gm200LoadResult::Matched(retained_gm200) =
-                load_retained_gm200_clocks_verified(id, dsn, silicon_uuid, boot0)
+                load_retained_gm200_clocks_verified(id, dsn, silicon_uuid, boot0, (*storage).gv100_owner_gen)
             {
                 if (*storage).retained_gm200_clocks.get().is_none() {
                     (*storage).retained_gm200_clocks.set(Some(retained_gm200));
@@ -1901,6 +1915,9 @@ fn clear_retained_gp100_baseline(id: PciIdentity) {
 #[derive(Clone, Copy)]
 struct RetainedGm200Slot {
     bdf_key: u64,
+    // Monotonic KernelGpu owner generation. A stale owner must never overwrite or
+    // clear a recovery record after a matching reprobe has claimed it.
+    owner_gen: u64,
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
@@ -1911,6 +1928,7 @@ struct RetainedGm200Slot {
 #[cfg(not(nv_rs_edu_guest))]
 const EMPTY_RETAINED_GM200: RetainedGm200Slot = RetainedGm200Slot {
     bdf_key: 0,
+    owner_gen: 0,
     dsn: 0,
     silicon_uuid: None,
     boot0: 0,
@@ -1972,6 +1990,7 @@ fn reserve_gm200_clocks_for_identity_with_hooks(
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    owner_gen: u64,
     module_get: fn() -> bool,
 ) -> bool {
     let verified_uuid = silicon_uuid.filter(|u| *u != [0u8; 16]);
@@ -1983,6 +2002,9 @@ fn reserve_gm200_clocks_for_identity_with_hooks(
     let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
     for slot in slots.iter_mut() {
         if slot.bdf_key == key {
+            if slot.owner_gen != owner_gen {
+                return false;
+            }
             if !slot.module_pinned {
                 if !module_get() {
                     return false;
@@ -2001,6 +2023,7 @@ fn reserve_gm200_clocks_for_identity_with_hooks(
                 return false;
             }
             slot.bdf_key = key;
+            slot.owner_gen = owner_gen;
             slot.dsn = dsn;
             slot.silicon_uuid = verified_uuid;
             slot.boot0 = boot0;
@@ -2019,12 +2042,14 @@ fn reserve_gm200_clocks_for_identity(
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    owner_gen: u64,
 ) -> bool {
     reserve_gm200_clocks_for_identity_with_hooks(
         id,
         dsn,
         silicon_uuid,
         boot0,
+        owner_gen,
         real_gv100_module_get,
     )
 }
@@ -2036,6 +2061,7 @@ fn retain_gm200_clocks_for_identity_with_hooks(
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+    owner_gen: u64,
     module_get: fn() -> bool,
 ) -> bool {
     if !saved.needs_restore() {
@@ -2050,6 +2076,9 @@ fn retain_gm200_clocks_for_identity_with_hooks(
     let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
     for slot in slots.iter_mut() {
         if slot.bdf_key == key {
+            if slot.owner_gen != owner_gen {
+                return false;
+            }
             if !slot.module_pinned {
                 if !module_get() {
                     return false;
@@ -2069,6 +2098,7 @@ fn retain_gm200_clocks_for_identity_with_hooks(
                 return false;
             }
             slot.bdf_key = key;
+            slot.owner_gen = owner_gen;
             slot.dsn = dsn;
             slot.silicon_uuid = verified_uuid;
             slot.boot0 = boot0;
@@ -2088,6 +2118,7 @@ fn retain_gm200_clocks_for_identity(
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
     saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks,
+    owner_gen: u64,
 ) -> bool {
     retain_gm200_clocks_for_identity_with_hooks(
         id,
@@ -2095,6 +2126,7 @@ fn retain_gm200_clocks_for_identity(
         silicon_uuid,
         boot0,
         saved,
+        owner_gen,
         real_gv100_module_get,
     )
 }
@@ -2111,6 +2143,7 @@ fn load_retained_gm200_clocks_verified_with_hooks(
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    owner_gen: u64,
     module_put: fn(),
 ) -> Gm200LoadResult {
     let key = gp100_bdf_key(id);
@@ -2122,15 +2155,18 @@ fn load_retained_gm200_clocks_verified_with_hooks(
         let mut out = (Gm200LoadResult::None, false);
         for slot in slots.iter_mut() {
             if slot.bdf_key == key {
-                let Some(saved) = slot.saved else {
-                    break;
-                };
                 let dsn_match = slot.dsn != 0 && dsn != 0 && slot.dsn == dsn;
                 let uuid_match = slot.silicon_uuid.is_some()
                     && verified_uuid.is_some()
                     && slot.silicon_uuid == verified_uuid;
                 if boot0_valid && slot.boot0 == boot0 && (dsn_match || uuid_match) {
-                    out = (Gm200LoadResult::Matched(saved), false);
+                    // The verified physical device has been reprobed under a new owner.
+                    // Transfer the recovery record so older owners cannot republish or clear it.
+                    slot.owner_gen = owner_gen;
+                    out = match slot.saved {
+                        Some(saved) => (Gm200LoadResult::Matched(saved), false),
+                        None => (Gm200LoadResult::None, false),
+                    };
                     break;
                 }
                 let confirmed_replacement = (boot0_valid && slot.boot0 != boot0)
@@ -2163,25 +2199,31 @@ fn load_retained_gm200_clocks_verified(
     dsn: u64,
     silicon_uuid: Option<[u8; 16]>,
     boot0: u32,
+    owner_gen: u64,
 ) -> Gm200LoadResult {
     load_retained_gm200_clocks_verified_with_hooks(
         id,
         dsn,
         silicon_uuid,
         boot0,
+        owner_gen,
         real_gv100_module_put,
     )
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn clear_retained_gm200_clocks_for_identity_with_hooks(id: PciIdentity, module_put: fn()) {
+fn clear_retained_gm200_clocks_for_identity_with_hooks(
+    id: PciIdentity,
+    owner_gen: u64,
+    module_put: fn(),
+) {
     let key = gp100_bdf_key(id);
     let need_put = {
         let _guard = Gm200RetentionGuard::lock();
         let slots = unsafe { &mut *RETAINED_GM200_CLOCKS.0.get() };
         let mut was_pinned = false;
         for slot in slots.iter_mut() {
-            if slot.bdf_key == key {
+            if slot.bdf_key == key && slot.owner_gen == owner_gen {
                 was_pinned = slot.module_pinned;
                 *slot = EMPTY_RETAINED_GM200;
                 RETAINED_GM200_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -2196,8 +2238,8 @@ fn clear_retained_gm200_clocks_for_identity_with_hooks(id: PciIdentity, module_p
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn clear_retained_gm200_clocks_for_identity(id: PciIdentity) {
-    clear_retained_gm200_clocks_for_identity_with_hooks(id, real_gv100_module_put);
+fn clear_retained_gm200_clocks_for_identity(id: PciIdentity, owner_gen: u64) {
+    clear_retained_gm200_clocks_for_identity_with_hooks(id, owner_gen, real_gv100_module_put);
 }
 
 #[derive(Clone, Copy)]
