@@ -16474,10 +16474,13 @@ impl Engine for LiveEngine {
     }
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
-        if crate::gpu::pramin_is_dirty(self.pci) {
-            return status::INVALID_STATE;
-        }
         if self.pramin_depth == 0 {
+            // Serialize the saved-window read against display/RMAPI PRAMIN users.
+            // The individual instance reads/writes take their own short lock, so
+            // this guard must not be retained across the whole instance transaction.
+            let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+                return status::INVALID_STATE;
+            };
             let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
                 return status::INVALID_STATE;
             };
@@ -16485,6 +16488,8 @@ impl Engine for LiveEngine {
                 return status::INVALID_STATE;
             }
             self.saved_pramin = saved;
+        } else if crate::gpu::pramin_is_dirty(self.pci) {
+            return status::INVALID_STATE;
         }
         self.pramin_depth += 1;
         status::OK
@@ -16494,13 +16499,18 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
-            let _ = crate::gpu::pramin_verify_restore(
-                self.pci,
-                &mut (),
-                self.saved_pramin,
-                |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
-                |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
-            );
+            // The instance operations use per-call PRAMIN guards. Reacquire the
+            // same leaf mutex around the final saved-window restoration so it
+            // cannot race a concurrent display or RMAPI transaction.
+            if let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) {
+                let _ = crate::gpu::pramin_verify_restore(
+                    self.pci,
+                    &mut (),
+                    self.saved_pramin,
+                    |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+                    |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+                );
+            }
         }
     }
 
