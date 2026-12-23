@@ -1108,6 +1108,15 @@ fn bar2_bringup(
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
     let default_us = bar2_default_us(lease, guard)?;
     recover_pramin_window(pci, guard)?;
+    let saved_window = {
+        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+        let _pramin = guard.try_lock_pramin()?;
+        let saved = guard.read(PRAMIN_WINDOW_REGISTER)?;
+        if is_pri_fault_word(saved) {
+            return Err(-5);
+        }
+        saved
+    };
     let computed = compute_placement(guard, verified_display)?;
     let inputs = bar2_setup::Inputs {
         visible_limit: computed.ranges.visible_limit,
@@ -1156,7 +1165,14 @@ fn bar2_bringup(
             }
         });
     }
-    teardown_bar2(guard, default_us, &mut window, &plan, runtime_retirement)?;
+    teardown_bar2(
+        guard,
+        default_us,
+        saved_window,
+        &mut window,
+        &plan,
+        runtime_retirement,
+    )?;
     outcome.map_err(|_| -5)?;
     Ok(computed.heap_after_test().ok())
 }
@@ -1165,6 +1181,7 @@ fn bar2_bringup(
 fn teardown_bar2(
     guard: &mut LockedGpuRegisters,
     default_us: u32,
+    saved_window: u32,
     window: &mut pramin::Window,
     plan: &bar2_setup::Plan,
     runtime_retirement: Option<bar1_bringup::RuntimeRetirement>,
@@ -1206,11 +1223,38 @@ fn teardown_bar2(
         nv_rs_bringup_note(pci, NOTE_BAR2_TEARDOWN, status);
         nv_rs_pci_bar2_unmap(pci);
     }
+    // Restore the exact pre-bring-up 0x1700 value after BAR2 is retired. If
+    // teardown itself left the window dirty, recover to a known window first,
+    // then restore and verify the original value under the shared leaf lock.
+    let recovered_for_restore = crate::gpu::pramin_recover_if_dirty(
+        pci,
+        &mut *io.registers,
+        |g, value| g.write(PRAMIN_WINDOW_REGISTER, value).is_ok(),
+        |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+    );
+    let restored = if recovered_for_restore {
+        match io.registers.try_lock_pramin() {
+            Ok(_pramin) => crate::gpu::pramin_verify_restore(
+                pci,
+                &mut *io.registers,
+                saved_window,
+                |g, value| g.write(PRAMIN_WINDOW_REGISTER, value).is_ok(),
+                |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+            ),
+            Err(_) => false,
+        }
+    } else {
+        false
+    };
     #[cfg(not(nv_rs_edu_guest))]
     if let (Ok(()), Some(retirement)) = (torn_down, runtime_retirement) {
         unsafe { crate::rmapi_node::confirm_runtime_bar2_disabled(retirement.slot) };
     }
-    torn_down.map_err(|_| -5)
+    if torn_down.is_err() || !restored {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 /// Unified owner of the GPU lock interval and hardware bring-up stages for
