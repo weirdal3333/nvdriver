@@ -4923,7 +4923,7 @@ fn restore_pending_gm200_clocks(lease: &GpuLease) -> bool {
                 g.clear_retained_gm200_clocks();
                 true
             } else {
-                let _ = g.retain_gm200_clocks(pending);
+                g.retain_gm200_clocks(pending);
                 false
             }
         }
