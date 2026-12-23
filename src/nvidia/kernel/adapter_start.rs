@@ -991,8 +991,13 @@ fn bar2_diag_verify(
     }
     *window = pramin::Window::new();
     let verified = match io.registers.try_lock_pramin() {
-        Ok(_pramin) => bar2_setup::set_default_window(io, window, plan)
-            .and_then(|()| bar2_setup::verify(io, window, plan)),
+        Ok(_pramin) => {
+            let reset = bar2_setup::set_default_window(io, window, plan);
+            if reset.is_err() {
+                crate::gpu::pramin_set_dirty(pci, true);
+            }
+            reset.and_then(|()| bar2_setup::verify(io, window, plan))
+        },
         Err(_) => Err(bar2_setup::Error::Register(nv_rs_abi::NvStatus::INVALID_LOCK_STATE)),
     };
     note(
@@ -1017,9 +1022,15 @@ fn bar2_setup_run(
         .try_lock_pramin()
         .map_err(|_| bar2_setup::Error::Register(nv_rs_abi::NvStatus::INVALID_LOCK_STATE))?;
     let mut outcome = bar2_setup::set_default_window(io, window, plan);
+    if outcome.is_err() {
+        crate::gpu::pramin_set_dirty(pci, true);
+    }
     note(NOTE_BAR2_STAGE, 0x0001_0000 | u32::from(outcome.is_err()));
     if outcome.is_ok() {
         outcome = bar2_setup::setup_gpu_va_space(io, window, plan);
+        if outcome.is_err() && window.recovery_required() {
+            crate::gpu::pramin_set_dirty(pci, true);
+        }
         note(NOTE_BAR2_STAGE, 0x0002_0000 | u32::from(outcome.is_err()));
     }
     if outcome.is_ok() {
@@ -1168,7 +1179,13 @@ fn teardown_bar2(
         bar2_setup::unbind_checked(&mut io)
     } else {
         match io.registers.try_lock_pramin() {
-            Ok(_pramin) => bar2_setup::teardown(&mut io, window, plan),
+            Ok(_pramin) => {
+                let result = bar2_setup::teardown(&mut io, window, plan);
+                if result.is_err() {
+                    crate::gpu::pramin_set_dirty(pci, true);
+                }
+                result
+            }
             Err(_) => Err(bar2_setup::Error::Register(
                 nv_rs_abi::NvStatus::INVALID_LOCK_STATE,
             )),
