@@ -210,6 +210,9 @@ impl Bar1Io<'_, '_> {
         let pci = self.pci();
         let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let saved = self.registers.read32(PRAMIN_WINDOW_REGISTER)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
         let offset = PRAMIN + (address & 0xffff) as u32;
         let outcome = (|| {
             let window = (address >> 16) as u32;
@@ -220,7 +223,13 @@ impl Bar1Io<'_, '_> {
             }
             match store {
                 Some(value) => self.registers.write32(offset, value).map(|()| value),
-                None => self.registers.read32(offset),
+                None => {
+                    let value = self.registers.read32(offset)?;
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
+                        return Err(NvStatus::INVALID_LOCK_STATE);
+                    }
+                    Ok(value)
+                }
             }
         })();
         let restored = crate::gpu::pramin_verify_restore(
