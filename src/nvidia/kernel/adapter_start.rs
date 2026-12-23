@@ -5553,7 +5553,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
                             vbios_limits.is_some()
                         }
-                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
+                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
+                        | Some(
+                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk,
+                        ) => true,
                         _ => false,
                     };
                     if ready_for_boost
