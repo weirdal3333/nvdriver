@@ -1025,7 +1025,10 @@ impl nv_rs_core::gpu::registers::RegisterIo for LockedGpuRegisters {
         self.read(offset).map_err(|_| nv_rs_abi::NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        self.write(offset, value)
+        // RegisterIo is also used by teardown/recovery after PM transitions.
+        // Never let a generic register write bypass the PCI adapter's suspend
+        // revocation check once the device has been classified as lost.
+        self.write_unless_suspend_revoked(offset, value)
             .map_err(|_| nv_rs_abi::NvStatus(0xffff))
     }
 }
@@ -1079,7 +1082,10 @@ impl nv_rs_core::gpu::registers::RegisterIo for GpuRegisters {
         self.read(offset).map_err(|_| nv_rs_abi::NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), nv_rs_abi::NvStatus> {
-        self.write(offset, value)
+        // RegisterIo is also used by teardown/recovery after PM transitions.
+        // Never let a generic register write bypass the PCI adapter's suspend
+        // revocation check once the device has been classified as lost.
+        self.write_unless_suspend_revoked(offset, value)
             .map_err(|_| nv_rs_abi::NvStatus(0xffff))
     }
 }
