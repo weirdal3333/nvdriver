@@ -2771,7 +2771,9 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     expected_args_off: u32,
     boot_nvdec: bool,
     boot_nvenc: bool,
+    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32, u64)>,
 ) -> Result<(u32, u32, u32), i32> {
+    *pmu_layout_out = None;
     use nv_rs_core::gpu::{
         evo_v0205::{
             mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem, v1_pte_vidmem,
@@ -3129,6 +3131,22 @@ fn gm200_boot_pmu_ls_and_bootstrap_gr(
     if pool_end > dmem_limit || (pool_off < msgq_end && pool_end > cmdq_off) {
         return Err(-5);
     }
+    // Preserve the validated DMEM queue layout for the later M40 PMU script transport.
+    // The R580 FBQ branch above has a different surface format and leaves this unset.
+    *pmu_layout_out = Some((
+        nv_rs_core::gpu::pmu_init::Layout {
+            base: u16::try_from(q_base).map_err(|_| -5)?,
+            queue_bytes: [
+                u16::try_from(q0_size).map_err(|_| -5)?,
+                u16::try_from(q1_size).map_err(|_| -5)?,
+                u16::try_from(msgq_size).map_err(|_| -5)?,
+            ],
+            pool_offset: u16::try_from(pool_off).map_err(|_| -5)?,
+            pool_bytes: u16::try_from(pool_bytes).map_err(|_| -5)?,
+        },
+        dmem_bytes,
+        pmu_surface,
+    ));
     let next_tail = if init_end < msgq_end {
         init_end
     } else {
@@ -3835,6 +3853,7 @@ fn gm200_boot_acr_and_fecs(
     acr_scratch: &mut LegacyAcrScratch,
     wpr1_locked: &mut bool,
     acr_falcon_halted: &mut bool,
+    pmu_layout_out: &mut Option<(nv_rs_core::gpu::pmu_init::Layout, u32, u64)>,
 ) -> Result<u64, i32> {
     use nv_rs_core::gpu::{
         gr_netlist::{Limits as NetLimits, Netlist},
@@ -4064,6 +4083,7 @@ fn gm200_boot_acr_and_fecs(
         pmu_args_off,
         nvdec_scrub_ok,
         nvenc_scrub_ok,
+        pmu_layout_out,
     )?;
 
     // 6. Start LS-bootstrapped FECS & GPCCS (`falcon_ls_start::fecs_start` / `gpccs_start` +
@@ -5100,6 +5120,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut gm200_acr_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());
     let mut gm200_fecs_ready = false;
     let mut gm200_wpr1_locked = false;
+    let mut gm200_pmu_layout: Option<(nv_rs_core::gpu::pmu_init::Layout, u32, u64)> = None;
+    let mut gm200_pmu = crate::gm200_pmu_script::StoreGuard::empty();
     let mut runtime_vram_bytes = vram_bytes;
 
     let init_res: Result<u64, i32> = (|| {
@@ -5167,8 +5189,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 acr_scratch,
                 &mut gm200_wpr1_locked,
                 &mut gm200_acr_halted,
+                &mut gm200_pmu_layout,
             ) {
                 Ok(sz) => {
+                    if let Some((layout, dmem_bytes, pmu_surface)) = gm200_pmu_layout.take() {
+                        gm200_pmu
+                            .save_layout_with_surface(layout, dmem_bytes, pmu_surface)
+                            .map_err(|_| -5)?;
+                    }
                     gm200_fecs_ready = true;
                     runtime_vram_bytes =
                         vram_bytes.min(phys_top.saturating_sub(GM200_FIRMWARE_VRAM_RESERVE));

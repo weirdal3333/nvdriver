@@ -793,6 +793,21 @@ pub fn prom_read32_checked<E, F: FnMut(u32) -> Result<u32, E>>(
     }
     read_word(offset).ok()
 }
+pub fn bios_read(fmt: &[u8], image: &[u8], offset: u32, dst: &mut [u32]) -> Result<(), NvStatus> {
+    let (packed, unpacked) = bios_calc_sizes(fmt);
+    let size = u32::try_from(image.len()).unwrap_or(u32::MAX);
+    if size < packed.wrapping_add(offset) {
+        let words = (unpacked / 4) as usize;
+        for slot in dst.iter_mut().take(words) {
+            // black_box: a run of zero stores must not become a `memset` call (kernel object).
+            *slot = core::hint::black_box(0);
+        }
+        return Err(NvStatus(0x37));
+    }
+    let src = image.get(offset as usize..).ok_or(NvStatus(0xffff))?;
+    bios_unpack_data(fmt, src, dst).map(|_| ())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -82,6 +82,7 @@ mod kernel_vec;
 #[allow(dead_code)]
 mod lsf_image;
 #[cfg(not(nv_rs_edu_guest))]
+mod gm200_pmu_script;
 mod maxwell_devinit;
 #[allow(dead_code)]
 mod mmu_init;
