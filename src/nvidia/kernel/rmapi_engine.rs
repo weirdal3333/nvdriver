@@ -12414,8 +12414,15 @@ impl LiveEngine {
                 match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                     ScrubCeOutcome::Done => {}
                     ScrubCeOutcome::Unavailable => {
-                        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                        self.flush_bus();
+                        if let Err(st) = self
+                            .pramin_copy_checked(vram, self.gr_ctx_vram, main_sz)
+                            .and_then(|()| self.flush_bus_checked())
+                        {
+                            if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                            }
+                            return Err(st);
+                        }
                     }
                     ScrubCeOutcome::RetirePending { submitted } => {
                         // Quarantine only a destination that actually received a submitted copy
@@ -12477,8 +12484,19 @@ impl LiveEngine {
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+                    if let Err(st) = self
+                        .pramin_copy_checked(vram, self.gr_ctx_vram, main_sz)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                            active: false,
+                            group_id: 0,
+                            vram,
+                            zcull_mode: 1,
+                            zcull_va: 0,
+                        });
+                        return Err(st);
+                    }
                 }
                 ScrubCeOutcome::RetirePending { submitted } => {
                     if !submitted {
