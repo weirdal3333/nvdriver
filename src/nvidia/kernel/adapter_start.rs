@@ -4974,29 +4974,29 @@ fn sample_gm200_mclk_override(lease: &GpuLease, gm200: bool) -> u32 {
 /// Restore retained GM200 clocks during runtime retirement. The caller refreshes telemetry
 /// after this helper returns and releases its register lease.
 #[inline(never)]
+fn restore_gm200_runtime_clocks_locked(g: &mut LockedGpuRegisters) -> Option<i32> {
+    if let Some(mut saved) = g.retained_gm200_clocks() {
+        if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+            g,
+            &mut saved,
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        )
+        .is_ok()
+        {
+            g.clear_retained_gm200_clocks();
+            None
+        } else {
+            g.retain_gm200_clocks(saved);
+            Some(-5)
+        }
+    } else {
+        None
+    }
+}
+
 fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
     match unsafe { lease.lock_register_io() } {
-        Ok(mut g) => {
-            if let Some(mut saved) = g.retained_gm200_clocks() {
-                if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
-                    &mut g,
-                    &mut saved,
-                    |us| {
-                        unsafe { nv_rs_os_busy_us(us) };
-                    },
-                )
-                .is_ok()
-                {
-                    g.clear_retained_gm200_clocks();
-                    None
-                } else {
-                    g.retain_gm200_clocks(saved);
-                    Some(-5)
-                }
-            } else {
-                None
-            }
-        }
+        Ok(mut g) => restore_gm200_runtime_clocks_locked(&mut g),
         Err(err) => Some(err),
     }
 }
@@ -5055,43 +5055,48 @@ impl Gm200M40RuntimeGovernors {
 fn gm200_m40_read_activity_and_thermal(
     guard: &mut LockedGpuRegisters,
 ) -> (Option<bool>, bool) {
-    let valid = |value: u32| {
-        value != u32::MAX && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value)
-    };
     let boot0 = match guard.read(0) {
-        Ok(value) if valid(value) => value,
+        Ok(value)
+            if value != u32::MAX
+                && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) =>
+        {
+            value
+        }
         _ => return (None, false),
     };
-    let pmc_enable = match guard.read(0x0000_0200) {
-        Ok(value) if valid(value) => value,
-        _ => return (None, false),
-    };
-    let gr_cur_ctx = match guard.read(0x0040_9b00) {
-        Ok(value) if valid(value) => value,
-        _ => return (None, false),
-    };
-    let gr_status = match guard.read(0x0040_0700) {
-        Ok(value) if valid(value) => value,
-        _ => return (None, false),
-    };
-    let engine_status = match guard.read(0x0000_2640) {
-        Ok(value) if valid(value) => value,
-        _ => return (None, false),
-    };
-    let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(
-        pmc_enable,
-        gr_cur_ctx,
-        gr_status,
-        engine_status,
-    );
-    // Fail closed on a hot or unreadable die sensor. This is the M40 VBIOS 87 C
-    // thermal target with a 2 C governor margin; no clock raise is allowed above it.
+    // Use the stock-derived PTOP/FIFO activity scanner. It observes discovered
+    // copy, video, SEC2 and other FIFO engines in addition to GR. Unknown
+    // metadata and MMIO/PRI faults remain invalid samples, never idle samples.
+    let busy = nv_rs_core::mmu::engine_discovery::observe_hardware_activity(
+        guard,
+        nv_rs_core::gpu::RuntimeVariant::PfMonolithic,
+    )
+    .ok()
+    .map(|activity| activity.is_busy());
+    // Fail closed on a hot or unreadable die sensor. The M40 VBIOS thermal
+    // target is 87 C; retain a 2 C governor margin.
     let thermal_safe = nv_rs_core::gpu::reclock_thermal_guard::reclock_gate(
         boot0,
         |reg| guard.read(reg).unwrap_or(u32::MAX),
     )
     .allows();
-    (Some(busy), thermal_safe)
+    (busy, thermal_safe)
+}
+
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_m40_run_memclk_locked(
+    guard: &mut LockedGpuRegisters,
+    store: &mut crate::gm200_pmu_script::StoreGuard,
+    up: bool,
+    target: nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget,
+) -> Result<(), crate::gm200_pmu_script::MemclkRunError> {
+    if up {
+        crate::gm200_pmu_script::run_memclk_up(guard, store, target)
+    } else {
+        crate::gm200_pmu_script::run_memclk_down(guard, store)
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5104,11 +5109,7 @@ fn gm200_m40_run_memclk(
 ) -> Result<(), crate::gm200_pmu_script::MemclkRunError> {
     let mut guard = unsafe { lease.lock_register_io() }
         .map_err(crate::gm200_pmu_script::MemclkRunError::PreSend)?;
-    if up {
-        crate::gm200_pmu_script::run_memclk_up(&mut guard, store, target)
-    } else {
-        crate::gm200_pmu_script::run_memclk_down(&mut guard, store)
-    }
+    gm200_m40_run_memclk_locked(&mut guard, store, up, target)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5137,11 +5138,10 @@ fn gm200_m40_governor_tick(
         Ok(mut guard) => gm200_m40_read_activity_and_thermal(&mut guard),
         Err(_) => (None, false),
     };
-    // RMAPI channel/TSG kick and allocation events supplement the GR MMIO sample,
-    // covering command submission for video/compute engines that may not leave GR busy.
+    // RMAPI channel/TSG events supplement PTOP's discovered FIFO-engine state.
     let busy = if rmapi_activity { Some(true) } else { busy };
 
-    let core_action = if thermal_safe {
+    let mut core_action = if thermal_safe {
         governors.core.observe(busy, elapsed_ms)
     } else if governors.core.is_high() {
         // A hot or unreadable sensor requests immediate return to the saved clocks.
@@ -5149,6 +5149,58 @@ fn gm200_m40_governor_tick(
     } else {
         M40CoreclkAction::None
     };
+    let mut mem_action = if thermal_safe {
+        governors.mem.observe(busy, elapsed_ms)
+    } else if governors.mem.is_high() {
+        governors.mem.observe(Some(false), 30_000)
+    } else {
+        M40MemclkAction::None
+    };
+
+    // For normal idle downshifts, recheck while holding the register lease and
+    // retain that same lease through the restore/PMU transition. A new RMAPI
+    // event, busy engine, invalid sample or lock failure cancels the downshift.
+    // Thermal-forced downshifts deliberately bypass the busy check.
+    let needs_mem_down = mem_action == M40MemclkAction::Down && governors.mem_active.is_some();
+    let needs_down_guard = core_action == M40CoreclkAction::Down || needs_mem_down;
+    let mut down_guard: Option<LockedGpuRegisters> = None;
+    if needs_down_guard {
+        match unsafe { lease.lock_register_io() } {
+            Ok(mut guard) => {
+                if thermal_safe {
+                    let current_epoch = crate::rmapi_node::gpu_activity_epoch(gpu_id);
+                    let recheck_busy = if current_epoch != activity_epoch {
+                        governors.last_activity_epoch = current_epoch;
+                        Some(true)
+                    } else {
+                        gm200_m40_read_activity_and_thermal(&mut guard).0
+                    };
+                    if recheck_busy != Some(false) {
+                        if core_action == M40CoreclkAction::Down {
+                            governors.core.observe(recheck_busy, elapsed_ms);
+                            core_action = M40CoreclkAction::None;
+                        }
+                        if mem_action == M40MemclkAction::Down {
+                            governors.mem.observe(recheck_busy, elapsed_ms);
+                            mem_action = M40MemclkAction::None;
+                        }
+                    }
+                }
+                down_guard = Some(guard);
+            }
+            Err(_) => {
+                if core_action == M40CoreclkAction::Down {
+                    governors.core.observe(None, elapsed_ms);
+                    core_action = M40CoreclkAction::None;
+                }
+                if mem_action == M40MemclkAction::Down {
+                    governors.mem.observe(None, elapsed_ms);
+                    mem_action = M40MemclkAction::None;
+                }
+            }
+        }
+    }
+
     match core_action {
         M40CoreclkAction::Up => {
             if restore_pending_gm200_clocks(lease) && apply_gm200_clock_policy(lease) {
@@ -5159,7 +5211,10 @@ fn gm200_m40_governor_tick(
             }
         }
         M40CoreclkAction::Down => {
-            if restore_gm200_runtime_clocks(lease).is_none() {
+            let restore_err = down_guard
+                .as_mut()
+                .and_then(restore_gm200_runtime_clocks_locked);
+            if restore_err.is_none() {
                 governors.core.transition_succeeded(M40CoreclkAction::Down);
             } else {
                 governors.core.transition_failed(true);
@@ -5169,13 +5224,6 @@ fn gm200_m40_governor_tick(
         M40CoreclkAction::None => {}
     }
 
-    let mem_action = if thermal_safe {
-        governors.mem.observe(busy, elapsed_ms)
-    } else if governors.mem.is_high() {
-        governors.mem.observe(Some(false), 30_000)
-    } else {
-        M40MemclkAction::None
-    };
     match mem_action {
         M40MemclkAction::Up => {
             let target = governors.mem_target.unwrap_or(M40MemclkTarget::Off);
@@ -5209,7 +5257,16 @@ fn gm200_m40_governor_tick(
         }
         M40MemclkAction::Down => {
             if governors.mem_active.is_some() {
-                match gm200_m40_run_memclk(lease, store, false, M40MemclkTarget::Off) {
+                let result = match down_guard.as_mut() {
+                    Some(guard) => gm200_m40_run_memclk_locked(
+                        guard,
+                        store,
+                        false,
+                        M40MemclkTarget::Off,
+                    ),
+                    None => Err(crate::gm200_pmu_script::MemclkRunError::PreSend(-5)),
+                };
+                match result {
                     Ok(()) => {
                         governors.mem_active = None;
                         governors.mem.transition_succeeded(M40MemclkAction::Down);
@@ -5233,6 +5290,7 @@ fn gm200_m40_governor_tick(
         M40MemclkAction::None => {}
     }
 }
+
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
