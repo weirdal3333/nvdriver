@@ -1167,7 +1167,12 @@ fn teardown_bar2(
     let torn_down = if runtime_retirement.is_some() {
         bar2_setup::unbind_checked(&mut io)
     } else {
-        bar2_setup::teardown(&mut io, window, plan)
+        match io.registers.try_lock_pramin() {
+            Ok(_pramin) => bar2_setup::teardown(&mut io, window, plan),
+            Err(_) => Err(bar2_setup::Error::Register(
+                nv_rs_abi::NvStatus::INVALID_LOCK_STATE,
+            )),
+        }
     };
     let status = torn_down.map_or_else(bar2_error_code, |()| 0);
     unsafe {
