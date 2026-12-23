@@ -4988,17 +4988,13 @@ struct Gm200M40RuntimeGovernors {
     mem: nv_rs_core::gpu::m40_memclk_governor::M40MemclkGovernor,
     mem_target: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
     mem_active: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
-    mem_restore_failed: bool,
     mem_gate_uncertain: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl Gm200M40RuntimeGovernors {
     fn from_module_params() -> Self {
-        use nv_rs_core::gpu::{
-            gm200_clock_boost::Gm200ClockMode,
-            m40_memclk_up::M40MemclkTarget,
-        };
+        use nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget;
         let core_mode = unsafe { nv_rs_gm200_core_clock_mode() };
         let core_target = unsafe { nv_rs_gm200_gpc_khz() };
         let core_enabled = unsafe { nv_rs_gm200_core_clock_auto() }
@@ -5009,9 +5005,8 @@ impl Gm200M40RuntimeGovernors {
         let mem_enabled = unsafe { nv_rs_gm200_memclk_auto() } && mem_target.is_some();
         let core_idle_ms = unsafe { nv_rs_gm200_core_clock_idle_ms() };
         let mem_idle_ms = unsafe { nv_rs_gm200_memclk_idle_ms() };
-        // Keep unknown modes fail-closed. The core target is re-validated against
-        // the live M40 VBIOS on every UP transition by the existing clock engine.
-        let _ = Gm200ClockMode::from_param(core_mode, core_target);
+        // The core target is re-validated against the live M40 VBIOS on every
+        // UP transition by the existing clock engine.
         Self {
             core: nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkGovernor::new(
                 core_enabled,
@@ -5025,7 +5020,6 @@ impl Gm200M40RuntimeGovernors {
             ),
             mem_target,
             mem_active: None,
-            mem_restore_failed: false,
             mem_gate_uncertain: false,
         }
     }
@@ -5176,7 +5170,6 @@ fn gm200_m40_governor_tick(
                         store.mark_stopped();
                         gm200_set_acr_recovery_pending(pci);
                     }
-                    governors.mem_restore_failed |= governors.mem_active.is_some();
                     governors.mem.transition_failed(governors.mem_active.is_some());
                     unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err)) };
                 }
@@ -5191,7 +5184,6 @@ fn gm200_m40_governor_tick(
                         unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
                     }
                     Err(err) => {
-                        governors.mem_restore_failed = true;
                         if matches!(
                             err,
                             crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
@@ -5916,14 +5908,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         } else {
                             unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, (-5i32) as u32) };
                         }
-                    } else {
-                        let _ = restore_pending_gm200_clocks(lease);
+                    } else if restore_pending_gm200_clocks(lease) {
                         let _ = apply_gm200_clock_policy(lease);
                     }
                 } else {
-                    // Keep non-M40 GM200 static clock handling unchanged.
-                    let _ = restore_pending_gm200_clocks(lease);
-                    let _ = apply_gm200_clock_policy(lease);
+                    // Keep non-M40 GM200 static clock handling unchanged, but never
+                    // apply a new policy over a baseline whose restore is still pending.
+                    if restore_pending_gm200_clocks(lease) {
+                        let _ = apply_gm200_clock_policy(lease);
+                    }
                 }
             }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
@@ -6078,13 +6071,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             ) {
                                 Ok(()) => {
                                     governors.mem_active = None;
-                                    governors.mem_restore_failed = false;
                                     unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
                                 }
                                 Err(err) => {
                                     gm200_memclk_restore_failed = true;
-                                    governors.mem_restore_failed = true;
-                                    if matches!(
+                                            if matches!(
                                         err,
                                         crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
                                     ) {
