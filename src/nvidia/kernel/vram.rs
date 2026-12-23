@@ -176,12 +176,12 @@ impl VramOwner {
                 linux_is_virtfn: pci.is_virtfn,
             })
             .map_err(Error::Profile)?;
+            let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
             // Never silently re-purpose a coherent/noncoherent SYS PRAMIN window.
             // The selected original CPU-copy leaf assumes a framebuffer window.
             if guard.read(0x1700).map_err(Error::Kernel)? & 0x03000000 != 0 {
                 return Err(Error::Input);
             }
-            let _pramin = guard.try_lock_pramin().map_err(Error::Kernel)?;
             let mut io = RegisterIo {
                 guard: &mut guard,
                 last: None,
@@ -190,6 +190,7 @@ impl VramOwner {
                 .probe
                 .discover(&mut io)
                 .map_err(|e| io.last.map(Error::Kernel).unwrap_or(Error::Memory(e)))?;
+            drop(_pramin);
             let mut storage = NonNull::new(
                 nv_rs_clock_store_alloc(mem::size_of::<[vram::Slot; CAPACITY]>())
                     .cast::<[vram::Slot; CAPACITY]>(),
