@@ -32,8 +32,6 @@ pub const fn sys_non_coherent_phys_fits(phys: u64) -> bool {
     (phys >> SYS_PHYS_BITS) == 0
 }
 
-
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Aperture {
     Video,
