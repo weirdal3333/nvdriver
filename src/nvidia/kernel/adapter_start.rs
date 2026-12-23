@@ -4897,6 +4897,98 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Apply the explicitly configured GM200 clock policy after runtime activation.
+///
+/// Kept out of the large Pascal pre-GSP startup routine so VBIOS/clock-policy
+/// temporaries do not push that routine beyond the kernel Rust stack-frame budget.
+#[inline(never)]
+fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
+    // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
+    // mode 1 is divider-only; mode 2 uses VBIOS/voltage-checked GPCPLL.
+    // Mode 3 is the legacy direct REFMPLL/MCLK path and is never used on M40.
+    let clock_mode_raw = unsafe { nv_rs_gm200_core_clock_mode() };
+    let requested_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
+    let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
+        clock_mode_raw,
+        requested_gpc_khz,
+    );
+    let pci_device = g.pci_device_id();
+    let mode_enabled = match clock_mode {
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz,
+            },
+        ) => {
+            // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
+            // M40. Require an explicit target there; other GM200 devices retain
+            // the clock engine's documented VBIOS-clamped default.
+            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+                || requested_gpc_khz != 0
+        }
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk) => {
+            // The current clock engine refuses its direct CPU MCLK sequence on
+            // M40; it remains available for supported non-M40 GM200 boards.
+            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+        }
+        _ => false,
+    };
+    if !mode_enabled {
+        return;
+    }
+
+    let vbios_limits = if matches!(
+        clock_mode,
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
+    ) {
+        use nv_rs_core::gpu::registers::RegisterIo;
+        let mut prom_fault = false;
+        let limits = nv_rs_core::gpu::gm200_clock_boost::read_prom_gpc_vbios_limits(
+            |offset| match g.read32(offset as u32) {
+                Ok(value) => value,
+                Err(_) => {
+                    prom_fault = true;
+                    u32::MAX
+                }
+            },
+        );
+        if prom_fault { None } else { limits }
+    } else {
+        None
+    };
+    let mode_has_required_limits = match clock_mode {
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
+            vbios_limits.is_some()
+        }
+        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
+        | Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk) => true,
+        _ => false,
+    };
+    if !mode_has_required_limits || !g.reserve_gm200_clock_recovery() {
+        return;
+    }
+
+    if let Some(mode) = clock_mode {
+        if let Some(saved) = nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
+            g,
+            pci_device,
+            mode,
+            vbios_limits.as_ref(),
+            |us| {
+                nv_rs_os_busy_us(us);
+            },
+        ) {
+            if saved.needs_restore() {
+                g.retain_gm200_clocks(saved);
+            } else {
+                g.clear_retained_gm200_clocks();
+            }
+        } else {
+            g.clear_retained_gm200_clocks();
+        }
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -5497,94 +5589,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                         Ok(None) => {}
                     }
-                    // Clock changes are explicitly opt-in. Mode 0 remains the stock
-                    // default; mode 1 is the divider-only path; mode 2 is the
-                    // VBIOS/voltage-checked M40 GPCPLL path. Mode 3 is the legacy direct
-                    // REFMPLL/MCLK path and is intentionally never called on Tesla M40.
-                    let clock_mode_raw = unsafe { nv_rs_gm200_core_clock_mode() };
-                    let requested_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
-                    let clock_mode = nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::from_param(
-                        clock_mode_raw,
-                        requested_gpc_khz,
-                    );
-                    let pci_device = g.pci_device_id();
-                    let mode_enabled = match clock_mode {
-                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
-                        Some(
-                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
-                                requested_gpc_khz,
-                            },
-                        ) => {
-                            // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
-                            // M40. Require an explicit target there; other GM200 devices retain
-                            // the clock engine's documented VBIOS-clamped default.
-                            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
-                                || requested_gpc_khz != 0
-                        }
-                        Some(
-                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk,
-                        ) => {
-                            // The current clock engine refuses its direct CPU MCLK sequence on
-                            // M40; it remains available for supported non-M40 GM200 boards.
-                            pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
-                        }
-                        _ => false,
-                    };
-                    let vbios_limits = if matches!(
-                        clock_mode,
-                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
-                    ) {
-                        use nv_rs_core::gpu::registers::RegisterIo;
-                        let mut prom_fault = false;
-                        let limits = nv_rs_core::gpu::gm200_clock_boost::read_prom_gpc_vbios_limits(
-                            |offset| match g.read32(offset as u32) {
-                                Ok(value) => value,
-                                Err(_) => {
-                                    prom_fault = true;
-                                    u32::MAX
-                                }
-                            },
-                        );
-                        if prom_fault { None } else { limits }
-                    } else {
-                        None
-                    };
-                    let mode_has_required_limits = match clock_mode {
-                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
-                            vbios_limits.is_some()
-                        }
-                        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
-                        | Some(
-                            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::LegacyFullWithMclk,
-                        ) => true,
-                        _ => false,
-                    };
-                    if ready_for_boost
-                        && mode_enabled
-                        && mode_has_required_limits
-                        && g.reserve_gm200_clock_recovery()
-                    {
-                        if let Some(mode) = clock_mode {
-                            if let Some(saved) =
-                                nv_rs_core::gpu::gm200_clock_boost::boost_gm200_clocks_mode(
-                                    &mut g,
-                                    pci_device,
-                                    mode,
-                                    vbios_limits.as_ref(),
-                                    |us| {
-                                        nv_rs_os_busy_us(us);
-                                    },
-                                )
-                            {
-                                if saved.needs_restore() {
-                                    g.retain_gm200_clocks(saved);
-                                } else {
-                                    g.clear_retained_gm200_clocks();
-                                }
-                            } else {
-                                g.clear_retained_gm200_clocks();
-                            }
-                        }
+                    if ready_for_boost {
+                        apply_gm200_clock_startup_policy(&mut g);
                     }
                 }
             }
