@@ -42,6 +42,7 @@ unsafe extern "C" {
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+    fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
     fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -4988,12 +4989,13 @@ struct Gm200M40RuntimeGovernors {
     mem: nv_rs_core::gpu::m40_memclk_governor::M40MemclkGovernor,
     mem_target: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
     mem_active: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
+    last_activity_epoch: u32,
     mem_gate_uncertain: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl Gm200M40RuntimeGovernors {
-    fn from_module_params() -> Self {
+    fn from_module_params(gpu_id: u32) -> Self {
         use nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget;
         let core_mode = unsafe { nv_rs_gm200_core_clock_mode() };
         let core_target = unsafe { nv_rs_gm200_gpc_khz() };
@@ -5020,6 +5022,7 @@ impl Gm200M40RuntimeGovernors {
             ),
             mem_target,
             mem_active: None,
+            last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(gpu_id),
             mem_gate_uncertain: false,
         }
     }
@@ -5108,10 +5111,17 @@ fn gm200_m40_governor_tick(
     if governors.mem_gate_uncertain {
         return;
     }
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+    let activity_epoch = crate::rmapi_node::gpu_activity_epoch(gpu_id);
+    let rmapi_activity = activity_epoch != governors.last_activity_epoch;
+    governors.last_activity_epoch = activity_epoch;
     let (busy, thermal_safe) = match unsafe { lease.lock_register_io() } {
         Ok(mut guard) => gm200_m40_read_activity_and_thermal(&mut guard),
         Err(_) => (None, false),
     };
+    // RMAPI channel/TSG kick and allocation events supplement the GR MMIO sample,
+    // covering command submission for video/compute engines that may not leave GR busy.
+    let busy = if rmapi_activity { Some(true) } else { busy };
 
     let core_action = if thermal_safe {
         governors.core.observe(busy, elapsed_ms)
@@ -5886,7 +5896,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             let mut gm200_m40_governors: Option<Gm200M40RuntimeGovernors> = None;
             if profile.id == ChipId::Gm200 {
                 if pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40 {
-                    let governors = Gm200M40RuntimeGovernors::from_module_params();
+                    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+                    let governors = Gm200M40RuntimeGovernors::from_module_params(gpu_id);
                     if governors.any_enabled() {
                         let core_auto = governors.core.is_enabled();
                         if restore_pending_gm200_clocks(lease) {
