@@ -397,10 +397,9 @@ fn run_encoded_script(
         return Err(MemclkRunError::PreSend(-5));
     }
     let enc_res = if is_up {
-        unsafe extern "C" {
-            fn nv_rs_gm200_mclk_tweak() -> u32;
-        }
-        let tweak = unsafe { nv_rs_gm200_mclk_tweak() };
+        // Live memory-clock tweaks are deliberately disabled: production accepts
+        // only the stock 3004 MHz profile. OC/tweak variants remain offline-test fixtures.
+        let tweak = 0u32;
         if tweak != 0 {
             unsafe { nv_rs_bringup_note(pci, 0x4c47_02e6, tweak) };
         }
