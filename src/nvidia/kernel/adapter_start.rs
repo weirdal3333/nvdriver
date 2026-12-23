@@ -4904,16 +4904,13 @@ fn poll_legacy_ina3221(
 
 /// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
 #[inline(never)]
-fn restore_pending_gm200_clocks(lease: &GpuLease, apply_policy: bool) -> bool {
+fn restore_pending_gm200_clocks(lease: &GpuLease) -> bool {
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
         return false;
     };
-    let mut ready = true;
     match g.try_load_retained_gm200_clocks() {
-        Err(()) => {
-            // Identity could not be read yet: preserve the snapshot and skip any new request.
-            ready = false;
-        }
+        Err(()) => false,
+        Ok(None) => true,
         Ok(Some(mut pending)) => {
             if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
                 &mut g,
@@ -4923,21 +4920,22 @@ fn restore_pending_gm200_clocks(lease: &GpuLease, apply_policy: bool) -> bool {
             .is_ok()
             {
                 g.clear_retained_gm200_clocks();
+                true
             } else {
                 let _ = g.retain_gm200_clocks(pending);
-                ready = false;
+                false
             }
         }
-        Ok(None) => {}
     }
-    if !ready {
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm200_clock_policy(lease: &GpuLease) -> bool {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
         return false;
-    }
-    if apply_policy {
-        apply_gm200_clock_startup_policy(&mut g)
-    } else {
-        true
-    }
+    };
+    apply_gm200_clock_startup_policy(&mut guard)
 }
 
 /// Read verified OneSrc memory-clock telemetry without extending a caller's stack frame.
@@ -5127,7 +5125,7 @@ fn gm200_m40_governor_tick(
     };
     match core_action {
         M40CoreclkAction::Up => {
-            if restore_pending_gm200_clocks(lease, true) {
+            if restore_pending_gm200_clocks(lease) && apply_gm200_clock_policy(lease) {
                 governors.core.transition_succeeded(M40CoreclkAction::Up);
             } else {
                 governors.core.transition_failed(true);
