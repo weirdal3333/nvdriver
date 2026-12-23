@@ -34,6 +34,11 @@ unsafe extern "C" {
     fn nv_rs_runtime_engines() -> bool;
     fn nv_rs_gm200_core_clock_mode() -> u32;
     fn nv_rs_gm200_gpc_khz() -> u32;
+    fn nv_rs_gm200_core_clock_auto() -> bool;
+    fn nv_rs_gm200_core_clock_idle_ms() -> u32;
+    fn nv_rs_gm200_memclk_auto() -> bool;
+    fn nv_rs_gm200_memclk_mhz() -> u32;
+    fn nv_rs_gm200_memclk_idle_ms() -> u32;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
@@ -4899,9 +4904,9 @@ fn poll_legacy_ina3221(
 
 /// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
 #[inline(never)]
-fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) {
+fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) -> bool {
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
-        return;
+        return false;
     };
     let mut ready_for_boost = true;
     match g.try_load_retained_gm200_clocks() {
@@ -4927,9 +4932,7 @@ fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) {
         }
         Ok(None) => {}
     }
-    if ready_for_boost {
-        apply_gm200_clock_startup_policy(&mut g);
-    }
+    ready_for_boost && apply_gm200_clock_startup_policy(&mut g)
 }
 
 /// Read verified OneSrc memory-clock telemetry without extending a caller's stack frame.
@@ -4981,7 +4984,7 @@ fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
 /// Kept out of the large Pascal pre-GSP startup routine so VBIOS/clock-policy
 /// temporaries do not push that routine beyond the kernel Rust stack-frame budget.
 #[inline(never)]
-fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
+fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
     // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
     // mode 1 is divider-only; mode 2 uses VBIOS/voltage-checked GPCPLL.
     // Mode 3 is the legacy direct REFMPLL/MCLK path and is never used on M40.
@@ -5013,7 +5016,7 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
         _ => false,
     };
     if !mode_enabled {
-        return;
+        return false;
     }
 
     let vbios_limits = if matches!(
@@ -5044,7 +5047,7 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
         _ => false,
     };
     if !mode_has_required_limits || !g.reserve_gm200_clock_recovery() {
-        return;
+        return false;
     }
 
     if let Some(mode) = clock_mode {
@@ -5058,13 +5061,28 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) {
             },
         ) {
             if saved.needs_restore() {
-                g.retain_gm200_clocks(saved);
+                if !g.retain_gm200_clocks(saved) {
+                    let mut retry = saved;
+                    if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
+                        g,
+                        &mut retry,
+                        |us| unsafe { nv_rs_os_busy_us(us) },
+                    ).is_err() {
+                        let _ = g.retain_gm200_clocks(retry);
+                        return false;
+                    }
+                    g.clear_retained_gm200_clocks();
+                }
             } else {
                 g.clear_retained_gm200_clocks();
             }
+            true
         } else {
             g.clear_retained_gm200_clocks();
+            false
         }
+    } else {
+        false
     }
 }
 
