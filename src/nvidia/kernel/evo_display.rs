@@ -714,7 +714,7 @@ pub(crate) fn map_maxwell_bar1_userd(
             let win = (addr >> 16) as u32;
             if win != cur_win {
                 if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                 {
                     write_ok = false;
                     break;
@@ -737,8 +737,13 @@ pub(crate) fn map_maxwell_bar1_userd(
             }
             i += 1;
         }
-        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+        let restore_ok = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), win| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        );
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
         }
