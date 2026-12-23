@@ -98,6 +98,41 @@ class LabelNameEncoding(unittest.TestCase):
         self.assertEqual(pl.quote("size/XS", safe=""), "size%2FXS")
 
 
+
+class ManagedLabelBootstrap(unittest.TestCase):
+    def test_definitions_cover_every_managed_label(self):
+        self.assertEqual(set(pl.LABEL_DEFINITIONS), pl.MANAGED)
+        self.assertTrue(all(len(color) == 6 for color, _ in pl.LABEL_DEFINITIONS.values()))
+
+    def test_only_requested_missing_labels_are_created(self):
+        calls = []
+        saved = pl._gh
+        pl._gh = lambda args: calls.append(args) or "{}"
+        existing = {"bug", "area/tools"}
+        try:
+            result = pl.ensure_repo_labels(
+                "owner/repo", {"size/L", "area/rust-core"}, existing
+            )
+        finally:
+            pl._gh = saved
+        self.assertEqual(result, {"bug", "area/tools", "size/L", "area/rust-core"})
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(args[:3] == ["api", "--method", "POST"] for args in calls))
+        flattened = [" ".join(args) for args in calls]
+        self.assertTrue(any("name=size/L" in x and "color=f08a24" in x for x in flattened))
+        self.assertTrue(any("name=area/rust-core" in x and "color=1d76db" in x for x in flattened))
+
+    def test_concurrent_label_creation_is_treated_as_success(self):
+        saved_gh, saved_labels = pl._gh, pl.repo_labels
+        pl._gh = lambda args: (_ for _ in ()).throw(pl.subprocess.CalledProcessError(1, args))
+        pl.repo_labels = lambda repo: {"size/XS", "area/tests"}
+        existing = set()
+        try:
+            result = pl.ensure_repo_labels("owner/repo", {"size/XS"}, existing)
+        finally:
+            pl._gh, pl.repo_labels = saved_gh, saved_labels
+        self.assertEqual(result, {"size/XS"})
+
 class PrForSha(unittest.TestCase):
     def test_finds_the_pr_with_that_head_and_none_otherwise(self):
         rows = [{"number": 7, "sha": "aaa"}, {"number": 9, "sha": "bbb"}]
