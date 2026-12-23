@@ -2296,20 +2296,20 @@ fn pramin_copy_bytes(
 
     let pci = regs.pci_token();
     let _pramin = regs.try_lock_pramin()?;
-    let saved = RegisterIo::read32(regs, 0x1700)?;
+    let saved = RegisterIo::read32(regs, 0x1700).map_err(|status| status.0 as i32)?;
     if is_pri_fault_word(saved) {
         return Err(-5);
     }
 
     let mut off = 0usize;
     let mut cur_win = u32::MAX;
-    let mut result = Ok(());
+    let mut result: Result<(), i32> = Ok(());
     while off < src.len() {
         let addr = vram_phys + off as u64;
         let win = (addr >> 16) as u32;
         if win != cur_win {
             if let Err(e) = RegisterIo::write32(regs, 0x1700, win) {
-                result = Err(e);
+                result = Err(e.0 as i32);
                 break;
             }
             let readback = match RegisterIo::read32(regs, 0x1700) {
@@ -2319,7 +2319,7 @@ fn pramin_copy_bytes(
                     break;
                 }
                 Err(e) => {
-                    result = Err(e);
+                    result = Err(e.0 as i32);
                     break;
                 }
             };
@@ -2331,7 +2331,7 @@ fn pramin_copy_bytes(
         let b3 = if off + 3 < src.len() { src[off + 3] } else { 0 };
         let word = u32::from_le_bytes([b0, b1, b2, b3]);
         if let Err(e) = RegisterIo::write32(regs, 0x70_0000 + ((addr & 0xffff) as u32), word) {
-            result = Err(e);
+            result = Err(e.0 as i32);
             break;
         }
         off += 4;
@@ -2348,9 +2348,9 @@ fn pramin_copy_bytes(
     if !restored {
         return Err(-5);
     }
-    RegisterIo::write32(regs, 0x7_0000, 1)?;
+    RegisterIo::write32(regs, 0x7_0000, 1).map_err(|status| status.0 as i32)?;
     for _ in 0..10_000 {
-        let value = RegisterIo::read32(regs, 0x7_0000)?;
+        let value = RegisterIo::read32(regs, 0x7_0000).map_err(|status| status.0 as i32)?;
         if is_pri_fault_word(value) {
             return Err(-5);
         }

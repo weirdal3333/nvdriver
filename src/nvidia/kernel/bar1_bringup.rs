@@ -208,7 +208,7 @@ impl Bar1Io<'_, '_> {
     /// window register put back.
     fn pramin(&mut self, address: u64, store: Option<u32>) -> Result<u32, NvStatus> {
         let pci = self.pci();
-        let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(NvStatus::INVALID_STATE)?;
+        let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let saved = self.registers.read32(PRAMIN_WINDOW_REGISTER)?;
         let offset = PRAMIN + (address & 0xffff) as u32;
         let outcome = (|| {
@@ -216,7 +216,7 @@ impl Bar1Io<'_, '_> {
             self.registers.write32(PRAMIN_WINDOW_REGISTER, window)?;
             let readback = self.registers.read32(PRAMIN_WINDOW_REGISTER)?;
             if readback != window || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) {
-                return Err(NvStatus::INVALID_STATE);
+                return Err(NvStatus::INVALID_LOCK_STATE);
             }
             match store {
                 Some(value) => self.registers.write32(offset, value).map(|()| value),
@@ -231,7 +231,7 @@ impl Bar1Io<'_, '_> {
             |regs| regs.read32(PRAMIN_WINDOW_REGISTER).ok(),
         );
         if !restored {
-            return Err(NvStatus::INVALID_STATE);
+            return Err(NvStatus::INVALID_LOCK_STATE);
         }
         outcome
     }
@@ -1018,19 +1018,19 @@ impl PraminBar1Io<'_> {
             );
             *self.saved_window = None;
             if !restored {
-                return Err(NvStatus::INVALID_STATE);
+                return Err(NvStatus::INVALID_LOCK_STATE);
             }
         }
         Ok(())
     }
 
     fn restore_window(&mut self) -> Result<(), NvStatus> {
-        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_STATE)?;
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         self.restore_window_locked()
     }
 
     fn write_words(&mut self, offset: u32, words: impl Iterator<Item = u32>) -> Result<(), NvStatus> {
-        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_STATE)?;
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let relative = offset.checked_sub(BAR2_BASE_RUNTIME).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let page = self.pages.get((u64::from(relative) / PAGE) as usize).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let window = u64::from(PRAMIN_WINDOW_REGISTER);

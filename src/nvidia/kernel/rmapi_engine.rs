@@ -10895,14 +10895,7 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            if profile.id.is_maxwell() {
-                if let Err(st) = self.pramin_zero_checked(dummy, 0x1000) {
-                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0075, st.0 as u32) };
-                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
-                }
-            } else {
-                self.pramin_zero(dummy, 0x1000);
-            }
+            self.pramin_zero(dummy, 0x1000);
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
@@ -14030,7 +14023,14 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
+            if profile.id.is_maxwell() {
+                if let Err(st) = self.pramin_zero_checked(dummy, 0x1000) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0075, st.0 as u32) };
+                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
