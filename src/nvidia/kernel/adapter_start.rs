@@ -4904,35 +4904,40 @@ fn poll_legacy_ina3221(
 
 /// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
 #[inline(never)]
-fn restore_pending_and_apply_gm200_clock_policy(lease: &GpuLease) -> bool {
+fn restore_pending_gm200_clocks(lease: &GpuLease, apply_policy: bool) -> bool {
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
         return false;
     };
-    let mut ready_for_boost = true;
+    let mut ready = true;
     match g.try_load_retained_gm200_clocks() {
         Err(()) => {
-            // Identity could not be read yet: preserve the snapshot and skip boosting.
-            ready_for_boost = false;
+            // Identity could not be read yet: preserve the snapshot and skip any new request.
+            ready = false;
         }
         Ok(Some(mut pending)) => {
             if nv_rs_core::gpu::gm200_clock_boost::restore_gm200_clocks(
                 &mut g,
                 &mut pending,
-                |us| {
-                    unsafe { nv_rs_os_busy_us(us) };
-                },
+                |us| unsafe { nv_rs_os_busy_us(us) },
             )
             .is_ok()
             {
                 g.clear_retained_gm200_clocks();
             } else {
-                g.retain_gm200_clocks(pending);
-                ready_for_boost = false;
+                let _ = g.retain_gm200_clocks(pending);
+                ready = false;
             }
         }
         Ok(None) => {}
     }
-    ready_for_boost && apply_gm200_clock_startup_policy(&mut g)
+    if !ready {
+        return false;
+    }
+    if apply_policy {
+        apply_gm200_clock_startup_policy(&mut g)
+    } else {
+        true
+    }
 }
 
 /// Read verified OneSrc memory-clock telemetry without extending a caller's stack frame.
@@ -5122,7 +5127,7 @@ fn gm200_m40_governor_tick(
     };
     match core_action {
         M40CoreclkAction::Up => {
-            if restore_pending_and_apply_gm200_clock_policy(lease) {
+            if restore_pending_gm200_clocks(lease, true) {
                 governors.core.transition_succeeded(M40CoreclkAction::Up);
             } else {
                 governors.core.transition_failed(true);
