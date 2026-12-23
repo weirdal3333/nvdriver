@@ -948,8 +948,12 @@ fn bar2_diag_verify(
         Ok(_pramin) => match io.registers.read(PRAMIN_WINDOW_REGISTER) {
             Ok(saved) if !is_pri_fault_word(saved) => {
                 let access = (|| {
-                    io.registers
-                        .write(PRAMIN_WINDOW_REGISTER, (directory >> 16) as u32)?;
+                    let selected = (directory >> 16) as u32;
+                    io.registers.write(PRAMIN_WINDOW_REGISTER, selected)?;
+                    let readback = io.registers.read(PRAMIN_WINDOW_REGISTER)?;
+                    if is_pri_fault_word(readback) || readback != selected {
+                        return Err(-5);
+                    }
                     let low = io
                         .registers
                         .read(0x70_0000 + (directory & 0xffff) as u32)?;
@@ -986,8 +990,11 @@ fn bar2_diag_verify(
         Err(errno) => note(NOTE_BAR2_PRAMIN, 0x8000_0000 | errno as u32),
     }
     *window = pramin::Window::new();
-    let verified = bar2_setup::set_default_window(io, window, plan)
-        .and_then(|()| bar2_setup::verify(io, window, plan));
+    let verified = match io.registers.try_lock_pramin() {
+        Ok(_pramin) => bar2_setup::set_default_window(io, window, plan)
+            .and_then(|()| bar2_setup::verify(io, window, plan)),
+        Err(_) => Err(bar2_setup::Error::Register(nv_rs_abi::NvStatus::INVALID_LOCK_STATE)),
+    };
     note(
         NOTE_BAR2_VERIFY,
         match verified {
@@ -1005,6 +1012,10 @@ fn bar2_setup_run(
     plan: &bar2_setup::Plan,
 ) -> Result<(), bar2_setup::Error> {
     let note = |code, value| unsafe { nv_rs_bringup_note(pci, code, value) };
+    let _pramin = io
+        .registers
+        .try_lock_pramin()
+        .map_err(|_| bar2_setup::Error::Register(nv_rs_abi::NvStatus::INVALID_LOCK_STATE))?;
     let mut outcome = bar2_setup::set_default_window(io, window, plan);
     note(NOTE_BAR2_STAGE, 0x0001_0000 | u32::from(outcome.is_err()));
     if outcome.is_ok() {
