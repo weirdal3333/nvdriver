@@ -702,7 +702,7 @@ pub(crate) fn map_maxwell_bar1_userd(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
-        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+        let Some(pramin) = crate::gpu::pramin_try_lock(pci) else {
             return Err(None);
         };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
@@ -747,6 +747,10 @@ pub(crate) fn map_maxwell_bar1_userd(
             |(), win| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_ok(),
             |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
         );
+        // PRAMIN serialization covers only page-table writes and window restoration.
+        // Drop it before FB flush / MMU invalidation so unrelated instance-memory users
+        // cannot be blocked behind a hardware completion poll.
+        drop(pramin);
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
         }
@@ -763,6 +767,24 @@ pub(crate) fn map_maxwell_bar1_userd(
         if !flushed {
             return Err(Some(va_base));
         }
+
+        // The Maxwell PRI MMU invalidate FIFO must have room before submitting the
+        // PDB + BAR1 invalidation sequence. Match the established M40 path: bounded
+        // polling, and fail closed if no FIFO slot becomes available.
+        let mut space_ok = false;
+        for _ in 0..10_000 {
+            if (rd32_valid(pci, REG_PFB_PRI_MMU_CTRL).map_err(|_| Some(va_base))?
+                & 0x00ff_0000)
+                != 0
+            {
+                space_ok = true;
+                break;
+            }
+        }
+        if !space_ok {
+            return Err(Some(va_base));
+        }
+
         wr32_checked(
             pci,
             REG_PFB_PRI_MMU_INVALIDATE_PDB,
