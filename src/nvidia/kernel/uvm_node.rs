@@ -2206,16 +2206,24 @@ impl SysmemPageTree {
         tlb: SplitTlb,
         changed: &mut bool,
     ) -> Result<(), SplitPrepErr> {
-        let Some((p0, i0)) = self.pde0_of(va) else {
-            return Ok(());
+        let (p0, i0, ip) = if self.v1 {
+            if self.v1_big_128k || (va >> mmu_v1::NUM_VA_BITS) != 0 {
+                return Ok(());
+            }
+            let (pde_idx, pte_idx) = mmu_v1::va_indices_4k(va, false);
+            (0usize, pde_idx, usize::from(pte_idx))
+        } else {
+            let Some((p0, i0)) = self.pde0_of(va) else {
+                return Ok(());
+            };
+            if split_2m && tlb != SplitTlb::Unavailable {
+                let _ = self.split_2m_checked(p0, i0, tlb)?;
+            }
+            (p0, i0, usize::from(self.indices(va).4))
         };
-        if split_2m && tlb != SplitTlb::Unavailable {
-            let _ = self.split_2m_checked(p0, i0, tlb)?;
-        }
         if ((va & (PAGE_64K - 1)) != 0 || remain < PAGE_64K)
             && let Some(bp) = self.find_big_child(p0, i0)
         {
-            let ip = usize::from(self.indices(va).4);
             let big_idx = (ip >> 4) as u32;
             let Some(pte_64k) = self.read64(bp, big_idx * 8) else {
                 return Err(SplitPrepErr::NoMemory);
@@ -2225,7 +2233,11 @@ impl SysmemPageTree {
                     return Err(SplitPrepErr::TlbTimeout);
                 }
                 let had_small = self.find_child(p0, i0).is_some();
-                let Some(pt) = self.attach_small_table(p0, i0) else {
+                let Some(pt) = (if self.v1 {
+                    self.find_or_alloc_child(0, i0, 1)
+                } else {
+                    self.attach_small_table(p0, i0)
+                }) else {
                     return Err(SplitPrepErr::NoMemory);
                 };
                 if !had_small {
@@ -2240,6 +2252,7 @@ impl SysmemPageTree {
         Ok(())
     }
 
+
     /// Shared boundary pre-split helper: splits partial 2 MiB boundaries when `allow_2m_split` is
     /// set and partial 64 KiB boundaries using `tlb`.
     fn prepare_unmap_boundaries_opt(
@@ -2249,10 +2262,36 @@ impl SysmemPageTree {
         allow_2m_split: bool,
         tlb: SplitTlb,
     ) -> (Result<(), SplitPrepErr>, bool) {
-        if !self.active || length == 0 || self.v1 {
+        if !self.active || length == 0 {
             return (Ok(()), false);
         }
         let mut changed = false;
+        if self.v1 {
+            if self.v1_big_128k {
+                return (Ok(()), false);
+            }
+            if let Err(err) = self.prepare_partial_unmap_at(base, length, false, tlb, &mut changed)
+            {
+                return (Err(err), changed);
+            }
+            let end_inclusive = base.saturating_add(length - 1);
+            let tail_64k = end_inclusive & !(PAGE_64K - 1);
+            if tail_64k > base {
+                let tail_64k_remain = end_inclusive - tail_64k + 1;
+                if tail_64k_remain < PAGE_64K
+                    && let Err(err) = self.prepare_partial_unmap_at(
+                        tail_64k,
+                        tail_64k_remain,
+                        false,
+                        tlb,
+                        &mut changed,
+                    )
+                {
+                    return (Err(err), changed);
+                }
+            }
+            return (Ok(()), changed);
+        }
         let head_partial_2m = allow_2m_split && ((base & (PAGE_2M - 1)) != 0 || length < PAGE_2M);
         if let Err(err) =
             self.prepare_partial_unmap_at(base, length, head_partial_2m, tlb, &mut changed)
@@ -2294,6 +2333,7 @@ impl SysmemPageTree {
         }
         (Ok(()), changed)
     }
+
 
     /// Pre-splits any 2 MiB or 64 KiB PTE covering the partial head or tail boundaries of
     /// `[base, base + length)` into 4 KiB PTEs without modifying any mapped translations
@@ -2489,6 +2529,23 @@ impl SysmemPageTree {
                 let remain_in_pt = slots - u64::from(pte_idx);
                 let remain_pages = (length - cur).div_ceil(PAGE_4K);
                 let n = remain_pages.min(remain_in_pt);
+                if !self.v1_big_128k
+                    && let Some(bp) = self.find_big_child(0, pde_idx)
+                {
+                    // Partial head/tail 64 KiB slots were pre-split above. Clear
+                    // only fully covered big leaves here, keeping boundary neighbours.
+                    let first_full_big = u64::from(pte_idx).div_ceil(16);
+                    let end_full_big = (u64::from(pte_idx) + n) / 16;
+                    if end_full_big > first_full_big
+                        && !self.zero64_batch(
+                            bp,
+                            (first_full_big as u32) * 8,
+                            (end_full_big - first_full_big) as u32,
+                        )
+                    {
+                        return false;
+                    }
+                }
                 if let Some(table) = self.find_child(0, pde_idx)
                     && !self.zero64_batch(table, u32::from(pte_idx) * 8, n as u32)
                 {
@@ -3710,6 +3767,94 @@ static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 /// window using 64-entry DMA-batched `write64_batch` calls. Returns the exact number of 4 KiB
 /// pages published (for rollback accounting on failure).
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn map_vram_64k_run_v1(
+    tree: &mut SysmemPageTree,
+    va: u64,
+    phys: u64,
+    count_64k: usize,
+    is_peer_vram: bool,
+    pid: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> (usize, Option<NvStatus>) {
+    if count_64k == 0
+        || !tree.active
+        || !tree.v1
+        || tree.v1_big_128k
+        || (va >> mmu_v1::NUM_VA_BITS) != 0
+        || (va & (PAGE_64K - 1)) != 0
+        || (phys & (PAGE_64K - 1)) != 0
+    {
+        return (0, None);
+    }
+    let (pde_idx, big_idx) = mmu_v1::va_indices_big(va, false);
+    let start_big = usize::from(big_idx);
+    let remain_in_pde = mmu_v1::big_pt_slots() - start_big;
+    let mut limit = count_64k.min(remain_in_pde).min(64);
+    if let Some(sp) = tree.find_child(0, pde_idx) {
+        let mut empty = 0usize;
+        while empty < limit {
+            let base_ip = ((start_big + empty) as u32) * 16;
+            if !tree.small_chunk_empty(sp, base_ip) {
+                break;
+            }
+            empty += 1;
+        }
+        limit = empty;
+    }
+    if limit == 0 {
+        return (0, None);
+    }
+    let aperture = if is_peer_vram {
+        mmu_v1::Aperture::Peer(pid)
+    } else {
+        mmu_v1::Aperture::Video
+    };
+    let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
+    let base_ptr = buf.as_mut_ptr().cast::<u64>();
+    let mut n = 0usize;
+    while n < limit {
+        let Some(p) = (n as u64)
+            .checked_mul(PAGE_64K)
+            .and_then(|off| phys.checked_add(off))
+        else {
+            break;
+        };
+        if !mmu_v1::phys_fits(aperture, p) {
+            break;
+        }
+        let raw = if is_peer_vram {
+            tree.encode_pte_peer_4k_kind(p, pid, prot, cached, kind)
+        } else {
+            tree.encode_pte_4k_kind(p, true, prot, cached, kind)
+        };
+        let pte = tree.convert_pte(raw);
+        unsafe { ptr::write(base_ptr.add(n), pte) };
+        n += 1;
+    }
+    if n == 0 {
+        return (0, Some(status::INVALID_ARGUMENT));
+    }
+    let vals = unsafe { slice::from_raw_parts(base_ptr.cast_const(), n) };
+    if let Some(bp) = tree.find_big_child(0, pde_idx) {
+        if !tree.write64_batch(bp, (start_big as u32) * 8, vals) {
+            return (0, Some(status::NO_MEMORY));
+        }
+        return (n, None);
+    }
+    let Some(bp) = tree.alloc_big_child_with_pte(0, pde_idx, start_big as u32, vals[0], false)
+    else {
+        // Big-page promotion is optional: the caller falls back to the checked 4 KiB path.
+        return (0, None);
+    };
+    if n > 1 && !tree.write64_batch(bp, ((start_big + 1) as u32) * 8, &vals[1..]) {
+        return (1, Some(status::NO_MEMORY));
+    }
+    (n, None)
+}
+
 #[inline(never)]
 fn map_vram_4k_run(
     tree: &mut SysmemPageTree,
