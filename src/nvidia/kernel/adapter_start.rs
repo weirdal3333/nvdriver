@@ -1177,7 +1177,7 @@ fn teardown_bar2(
     };
     let recovered = crate::gpu::pramin_recover_if_dirty(
         pci,
-        io.registers,
+        &mut *io.registers,
         |g, value| g.write(PRAMIN_WINDOW_REGISTER, value).is_ok(),
         |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
     );
