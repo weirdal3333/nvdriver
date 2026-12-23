@@ -237,6 +237,10 @@ struct nv_rs_pci {
     void __iomem *bar1_wc;
     resource_size_t bar1_wc_length;
     struct mutex access;
+    /* Leaf lock for serialized PRAMIN window save/select/access/restore. */
+    struct mutex pramin_lock;
+    /* Sticky after failed 0x1700 restore readback; clear only after verified recovery. */
+    bool pramin_window_dirty;
     raw_spinlock_t timer_irq;
     raw_spinlock_t fifo_irq;
     raw_spinlock_t fifo_context_irq;
@@ -1387,6 +1391,8 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     dma_set_max_seg_size(&pdev->dev, U32_MAX);
     nv_rs_pci_configure_relaxed_ordering(p);
     mutex_init(&p->access);
+    mutex_init(&p->pramin_lock);
+    p->pramin_window_dirty = false;
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && defined(CONFIG_PM)
     INIT_WORK(&p->pm_runtime_err_work, nv_rs_pci_pm_runtime_err_work_fn);
     mutex_init(&p->pm_runtime_err_lock);
@@ -2470,4 +2476,43 @@ unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *p)
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *p, unsigned long flags)
 {
     raw_spin_unlock_irqrestore(&p->pmu_dmem_irq, flags);
+}
+
+
+/* PRAMIN window 0x1700 is shared by adapter_start, rmapi_engine, and
+ * evo_display. Callers hold their normal per-GPU owner/API lock before this
+ * leaf mutex; it is deliberately separate from the general PCI access mutex. */
+void nv_rs_pci_pramin_lock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_lock(&p->pramin_lock);
+}
+
+bool nv_rs_pci_pramin_lock_checked(struct nv_rs_pci *p)
+{
+    if (!p)
+        return false;
+    mutex_lock(&p->pramin_lock);
+    if (READ_ONCE(p->pramin_window_dirty)) {
+        mutex_unlock(&p->pramin_lock);
+        return false;
+    }
+    return true;
+}
+
+void nv_rs_pci_pramin_unlock(struct nv_rs_pci *p)
+{
+    if (p)
+        mutex_unlock(&p->pramin_lock);
+}
+
+void nv_rs_pci_pramin_set_dirty(struct nv_rs_pci *p, bool dirty)
+{
+    if (p)
+        WRITE_ONCE(p->pramin_window_dirty, dirty);
+}
+
+bool nv_rs_pci_pramin_is_dirty(struct nv_rs_pci *p)
+{
+    return p && READ_ONCE(p->pramin_window_dirty);
 }
