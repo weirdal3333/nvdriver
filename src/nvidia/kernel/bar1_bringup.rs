@@ -1027,8 +1027,28 @@ impl PraminBar1Io<'_> {
     }
 
     fn restore_window(&mut self) -> Result<(), NvStatus> {
-        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
-        self.restore_window_locked()
+        let saved = *self.saved_window;
+        if saved.is_none() && !crate::gpu::pramin_is_dirty(self.pci) {
+            return Ok(());
+        }
+        // This is the retry path after a failed restore. Unlike the normal
+        // checked lock, recovery must be allowed to acquire the leaf mutex
+        // while the sticky dirty latch is set.
+        let target = saved.unwrap_or(0);
+        let restored = crate::gpu::pramin_recover_window(
+            self.pci,
+            &mut (),
+            target,
+            |(), value| {
+                pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), value).is_ok()
+            },
+            |()| read_pri32(self.pci, PRAMIN_WINDOW_REGISTER).ok(),
+        );
+        if !restored {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        *self.saved_window = None;
+        Ok(())
     }
 
     fn write_words(&mut self, offset: u32, words: impl Iterator<Item = u32>) -> Result<(), NvStatus> {
