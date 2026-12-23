@@ -1601,6 +1601,18 @@ mod runtime_hold_tests {
             assert_eq!(fixture_vram_window_value(), valid);
             assert_eq!(fixture_vram_word(pages[0]), 0x1234);
 
+            // A failed earlier restore leaves a saved selector and sets the
+            // shared dirty latch. Cleanup must use the recovery lock (which
+            // deliberately works while dirty), then clear the saved token.
+            *io.saved_window = Some(valid);
+            crate::gpu::pramin_set_dirty(pci, true);
+            pci_write32_checked(pci, u64::from(PRAMIN_WINDOW_REGISTER), 0).unwrap();
+            assert!(crate::gpu::pramin_is_dirty(pci));
+            io.restore_window().unwrap();
+            assert_eq!(*io.saved_window, None);
+            assert_eq!(fixture_vram_window_value(), valid);
+            assert!(!crate::gpu::pramin_is_dirty(pci));
+
             fixture_vram_disable();
             fixture_fault_size_unlock();
             assert_eq!(fixture_pci_close(pci), 0);
