@@ -6237,7 +6237,15 @@ impl LiveEngine {
                     break;
                 }
             };
-            if phys >= (1u64 << 40) {
+            let fits = if is_video {
+                nv_rs_core::uvm::mmu_v1::phys_fits(
+                    nv_rs_core::uvm::mmu_v1::Aperture::Video,
+                    phys,
+                )
+            } else {
+                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
+            };
+            if (phys & 0xfff) != 0 || !fits {
                 err_st = status::INVALID_ARGUMENT;
                 break;
             }
@@ -6399,7 +6407,10 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || pdb == 0 {
             return status::INVALID_STATE;
         }
-        if pdb >= (1u64 << 40) || vram_phys >= (1u64 << 40) {
+        if pdb >= (1u64 << 37) || vram_phys >= (1u64 << 37) {
+            return status::INVALID_ARGUMENT;
+        }
+        if (va_base & 0xffff) != 0 || (vram_phys & 0xffff) != 0 {
             return status::INVALID_ARGUMENT;
         }
         if !self.uses_mmu_v1_per_vas_big_page(0) {
@@ -6411,7 +6422,7 @@ impl LiveEngine {
         let Some(span) = big_page_count.checked_mul(0x1_0000) else {
             return status::INVALID_ARGUMENT;
         };
-        if vram_phys.checked_add(span).is_none_or(|end| end > (1u64 << 40)) {
+        if vram_phys.checked_add(span).is_none_or(|end| end > (1u64 << 37)) {
             return status::INVALID_ARGUMENT;
         }
         let Some(va_end) = va_base.checked_add(span) else {
@@ -23316,11 +23327,85 @@ mod tests {
 
         let pdb = eng.alloc_vaspace_page_dir(0).unwrap().expect("v1 PDB");
         let cursor_after_pdb = eng.vram_cursor;
+        let va_big = 0x0010_0000;
+        let phys_big = 0x0040_0000;
+
+        // The Maxwell big-page helper must reject non-64 KiB VAs/VRAM and any
+        // video address at or above bit 37 before allocating or publishing PTs.
+        assert_eq!(
+            eng.map_v1_big_vram_in_pdb(
+                pdb,
+                va_big,
+                1u64 << 37,
+                1,
+                0xfe,
+                false,
+                false,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.map_v1_big_vram_in_pdb(
+                pdb,
+                va_big + 0x1000,
+                phys_big,
+                1,
+                0xfe,
+                false,
+                false,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.map_v1_big_vram_in_pdb(
+                pdb,
+                va_big,
+                phys_big + 0x1000,
+                1,
+                0xfe,
+                false,
+                false,
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(eng.vram_cursor, cursor_after_pdb);
+
+        // The 4 KiB video path also rejects >=37-bit and unaligned physical
+        // addresses rather than allowing the PTE encoder to truncate them.
+        let va_bad_4k = 0x0030_0000;
+        assert_eq!(
+            eng.map_v1_pages_in_pdb(
+                pdb,
+                va_bad_4k,
+                1,
+                true,
+                0xfe,
+                false,
+                false,
+                false,
+                false,
+                |_| Ok(1u64 << 37),
+            ),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.map_v1_pages_in_pdb(
+                pdb,
+                va_bad_4k,
+                1,
+                true,
+                0xfe,
+                false,
+                false,
+                false,
+                false,
+                |_| Ok(phys_big + 1),
+            ),
+            status::INVALID_ARGUMENT
+        );
 
         // 1. 64 KiB-aligned VRAM mapping installs into the 8 KiB big-page table without
         // allocating a 128 KiB small-page table.
-        let va_big = 0x0010_0000;
-        let phys_big = 0x0040_0000;
         assert_eq!(
             eng.map_vram_in_pdb_full(pdb, va_big, phys_big, 0x2_0000, 0xfe, false, false, false),
             status::OK

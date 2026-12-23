@@ -482,6 +482,7 @@ impl SysmemPageTree {
             match level {
                 0 => mmu_v1::pdb_bytes(self.v1_big_128k),
                 1 => mmu_v1::small_pt_bytes(self.v1_big_128k),
+                RESERVED_BIG_LEAF_LEVEL if !self.v1_big_128k => mmu_v1::big_pt_bytes(),
                 _ => PAGE_4K as u32,
             }
         } else {
@@ -671,7 +672,8 @@ impl SysmemPageTree {
         {
             return None;
         }
-        let page = self.alloc_pt_page(4)?;
+        let actual_level = if self.v1 { RESERVED_BIG_LEAF_LEVEL } else { 4 };
+        let page = self.alloc_pt_page(actual_level)?;
         self.push_page(page)
     }
 
@@ -992,6 +994,14 @@ impl SysmemPageTree {
         }
     }
 
+    /// Encodes a Maxwell v1 dual PDE, preserving both the 64 KiB big and 4 KiB small table halves.
+    fn v1_dual_pde(&self, big_idx: Option<usize>, small_idx: Option<usize>) -> u64 {
+        let pages = self.pages.as_slice();
+        let big = big_idx.map(|i| (pages[i].phys, pages[i].vid()));
+        let small = small_idx.map(|i| (pages[i].phys, pages[i].vid()));
+        mmu_v1::make_pde(big, small)
+    }
+
     fn destroy(&mut self, pools: &mut SemaphorePoolTable) {
         if self.active && self.root_phys != 0 {
             // the GPU VA space's channels leave the fault handler's instance table with its tree
@@ -1262,6 +1272,51 @@ impl SysmemPageTree {
         pte_64k: u64,
         allow_reserved_big: bool,
     ) -> Option<usize> {
+        if self.v1 {
+            // Maxwell GM20x uses one 8-byte dual PDE per 64 MiB VA window. The
+            // big-page table has 1024 x 64 KiB entries and coexists with the
+            // small-page table in the same PDE.
+            if self.v1_big_128k
+                || p0 != 0
+                || big_idx as usize >= mmu_v1::big_pt_slots()
+                || usize::from(slot) >= self.children(0).len()
+            {
+                return None;
+            }
+            if let Some(existing) = self.find_big_child(0, slot) {
+                return self.write64(existing, big_idx * 8, pte_64k).then_some(existing);
+            }
+            if self.pages.as_slice()[0].big_children.is_null() {
+                let slots = self.child_slots(0);
+                let arr = unsafe {
+                    nv_rs_uvm_kvzalloc(slots.checked_mul(mem::size_of::<u32>())?)
+                }.cast::<u32>();
+                if arr.is_null() {
+                    return None;
+                }
+                self.pages.as_mut_slice()[0].big_children = arr;
+            }
+            let table = self.alloc_big_page(allow_reserved_big)?;
+            let arr = self.pages.as_slice()[0].big_children;
+            let children = unsafe { slice::from_raw_parts_mut(arr, self.child_slots(0)) };
+            if !mmu_v2::set_dir_child(children, slot, table) {
+                self.release_last_page(table);
+                return None;
+            }
+            let small = self.find_child(0, slot);
+            let pde = self.v1_dual_pde(Some(table), small);
+            // Publish bottom-up: fully populate the big leaf before exposing its PDE.
+            let linked = self.write64(table, big_idx * 8, pte_64k)
+                && self.write64(0, u32::from(slot) * 8, pde);
+            if !linked {
+                let arr = self.pages.as_slice()[0].big_children;
+                unsafe { *arr.add(usize::from(slot)) = 0 };
+                self.release_last_page(table);
+                return None;
+            }
+            return Some(table);
+        }
+
         if let Some(i) = self.find_big_child(p0, slot) {
             return self.write64(i, big_idx * 8, pte_64k).then_some(i);
         }
@@ -1425,7 +1480,14 @@ impl SysmemPageTree {
         let Some(big_pt) = self.find_big_child(p0, i0) else {
             return true;
         };
-        let ip = usize::from(self.indices(va).4);
+        let ip = if self.v1 {
+            if self.v1_big_128k || (va >> mmu_v1::NUM_VA_BITS) != 0 {
+                return false;
+            }
+            usize::from(mmu_v1::va_indices_4k(va, false).1)
+        } else {
+            usize::from(self.indices(va).4)
+        };
         let big_idx = (ip >> 4) as u32;
         let Some(pte_64k) = self.read64(big_pt, big_idx * 8) else {
             return false;
@@ -1437,7 +1499,12 @@ impl SysmemPageTree {
             return false;
         };
         // Phase 1: block 4 KiB fallback with unmapped_pte and evict cached 64 KiB TLB entries.
-        if !self.write64(big_pt, big_idx * 8, mmu_v2::unmapped_pte_64k(self.v3)) {
+        let unmapped = if self.v1 {
+            mmu_v1::unmapped_pte(mmu_v1::PAGE_64K)
+        } else {
+            mmu_v2::unmapped_pte_64k(self.v3)
+        };
+        if !self.write64(big_pt, big_idx * 8, unmapped) {
             SplitTlb::end(locked);
             return false;
         }
@@ -1458,6 +1525,8 @@ impl SysmemPageTree {
         for sub in 0..16usize {
             let pte_4k = if zero_target && sub == target_sub {
                 0
+            } else if self.v1 {
+                mmu_v1::split_64k_pte(pte_64k, sub)
             } else {
                 mmu_v2::split_64k_pte(pte_64k, sub, self.v3)
             };
@@ -1678,7 +1747,10 @@ impl SysmemPageTree {
         let index = child;
         let child = self.pages.as_slice()[index];
         let pde = self.pde(child.phys, child.vid());
-        let linked = if level == 4 {
+        let linked = if self.v1 && level == 1 {
+            let dual = self.v1_dual_pde(self.find_big_child(parent, slot), Some(index));
+            self.write64(parent, u32::from(slot) * 8, dual)
+        } else if level == 4 {
             // PDE0 entries are 16 bytes: low 8 B has IS_PDE (bit 0 = 0 for PDE),
             // upper 8 B points to the 4K PTE table (the small half is laid out as a single PDE).
             // Clear low 8 B in case a 2M PTE previously lived in this slot.
@@ -1787,6 +1859,12 @@ impl SysmemPageTree {
             let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
                 return false;
             };
+            if !self.v1_big_128k
+                && self.find_big_child(0, pde_idx).is_some()
+                && !self.split_64k_if_valid(0, pde_idx, va, pt, false, tlb)
+            {
+                return false;
+            }
             return self.write64(pt, u32::from(pte_idx) * 8, pte);
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
@@ -1840,9 +1918,32 @@ impl SysmemPageTree {
             if ptes.len() > slots - start_ip {
                 return false;
             }
+            if !self.v1_big_128k
+                && self.find_big_child(0, pde_idx).is_some()
+            {
+                let Some(table) = self.find_or_alloc_child(0, pde_idx, 1) else {
+                    return false;
+                };
+                let pde_base = u64::from(pde_idx) << 26;
+                let first_chunk = start_ip >> 4;
+                let last_chunk = (start_ip + ptes.len() - 1) >> 4;
+                for chunk in first_chunk..=last_chunk {
+                    let chunk_va = pde_base | ((chunk as u64) << 16);
+                    if !self.split_64k_if_valid(
+                        0,
+                        pde_idx,
+                        chunk_va,
+                        table,
+                        false,
+                        SplitTlb::Locked,
+                    ) {
+                        return false;
+                    }
+                }
+                return self.write64_batch(table, (start_ip as u32) * 8, ptes);
+            }
             if let Some(table) = self.find_child(0, pde_idx) {
-                self.write64_batch(table, (start_ip as u32) * 8, ptes);
-                return true;
+                return self.write64_batch(table, (start_ip as u32) * 8, ptes);
             }
             if usize::from(pde_idx) >= self.children(0).len() {
                 return false;
@@ -1850,12 +1951,21 @@ impl SysmemPageTree {
             let Some(table) = self.alloc_page(1) else {
                 return false;
             };
-            self.write64_batch(table, (start_ip as u32) * 8, ptes);
-            if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, table) {
+            if !self.write64_batch(table, (start_ip as u32) * 8, ptes) {
+                self.release_last_page(table);
                 return false;
             }
-            let pde = self.pde(self.pages.as_slice()[table].phys, false);
-            return self.write64(0, u32::from(pde_idx) * 8, pde);
+            if !mmu_v2::set_dir_child(self.children_mut(0), pde_idx, table) {
+                self.release_last_page(table);
+                return false;
+            }
+            let pde = self.v1_dual_pde(self.find_big_child(0, pde_idx), Some(table));
+            if !self.write64(0, u32::from(pde_idx) * 8, pde) {
+                self.children_mut(0)[usize::from(pde_idx)] = 0;
+                self.release_last_page(table);
+                return false;
+            }
+            return true;
         }
         let (_, _, _, i0, ip) = self.indices(va);
         let start_ip = usize::from(ip);
@@ -1927,6 +2037,7 @@ impl SysmemPageTree {
         true
     }
 
+
     fn sysmem_pte_template(&self, prot: Protection, cached: bool, kind: u64) -> u64 {
         let raw = mmu_v2::make_pte_4k_kind(0, false, prot, cached, kind);
         #[cfg(not(nv_rs_edu_guest))]
@@ -1952,6 +2063,16 @@ impl SysmemPageTree {
         cached: bool,
         kind: u64,
     ) -> bool {
+        if self.v1 {
+            let aperture = if is_video {
+                mmu_v1::Aperture::Video
+            } else {
+                mmu_v1::Aperture::SystemCoherent
+            };
+            if !mmu_v1::phys_fits(aperture, phys) {
+                return false;
+            }
+        }
         let pte = self.encode_pte_4k_kind(phys, is_video, prot, cached, kind);
         self.write_pte_4k(va, pte)
     }
@@ -1976,6 +2097,9 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
+        if self.v1 && !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, phys) {
+            return false;
+        }
         let pte = self.encode_pte_4k_kind(phys, false, prot, cached, mmu_v2::PTE_KIND_PITCH);
         let pte = self.convert_pte(pte);
         self.write_pte_4k_in(va, pte, tlb)
@@ -2006,8 +2130,34 @@ impl SysmemPageTree {
                 return true;
             }
             let (pde_idx, pte_idx) = mmu_v1::va_indices_4k(va, self.v1_big_128k);
+            if !self.v1_big_128k
+                && let Some(big_pt) = self.find_big_child(0, pde_idx)
+            {
+                let small_pt = match self.find_child(0, pde_idx) {
+                    Some(pt) => pt,
+                    None => {
+                        let Some(pte_64k) = self.read64(big_pt, u32::from(pte_idx >> 4) * 8) else {
+                            return false;
+                        };
+                        if pte_64k & mmu_v2::PTE_VALID_TRUE == 0 {
+                            return true;
+                        }
+                        if tlb == SplitTlb::Unavailable {
+                            return false;
+                        }
+                        let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
+                            return false;
+                        };
+                        pt
+                    }
+                };
+                if !self.split_64k_if_valid(0, pde_idx, va, small_pt, true, tlb) {
+                    return false;
+                }
+                return self.write64(small_pt, u32::from(pte_idx) * 8, 0);
+            }
             if let Some(table) = self.find_child(0, pde_idx) {
-                self.write64(table, u32::from(pte_idx) * 8, 0);
+                return self.write64(table, u32::from(pte_idx) * 8, 0);
             }
             return true;
         }
@@ -2056,16 +2206,24 @@ impl SysmemPageTree {
         tlb: SplitTlb,
         changed: &mut bool,
     ) -> Result<(), SplitPrepErr> {
-        let Some((p0, i0)) = self.pde0_of(va) else {
-            return Ok(());
+        let (p0, i0, ip) = if self.v1 {
+            if self.v1_big_128k || (va >> mmu_v1::NUM_VA_BITS) != 0 {
+                return Ok(());
+            }
+            let (pde_idx, pte_idx) = mmu_v1::va_indices_4k(va, false);
+            (0usize, pde_idx, usize::from(pte_idx))
+        } else {
+            let Some((p0, i0)) = self.pde0_of(va) else {
+                return Ok(());
+            };
+            if split_2m && tlb != SplitTlb::Unavailable {
+                let _ = self.split_2m_checked(p0, i0, tlb)?;
+            }
+            (p0, i0, usize::from(self.indices(va).4))
         };
-        if split_2m && tlb != SplitTlb::Unavailable {
-            let _ = self.split_2m_checked(p0, i0, tlb)?;
-        }
         if ((va & (PAGE_64K - 1)) != 0 || remain < PAGE_64K)
             && let Some(bp) = self.find_big_child(p0, i0)
         {
-            let ip = usize::from(self.indices(va).4);
             let big_idx = (ip >> 4) as u32;
             let Some(pte_64k) = self.read64(bp, big_idx * 8) else {
                 return Err(SplitPrepErr::NoMemory);
@@ -2075,7 +2233,11 @@ impl SysmemPageTree {
                     return Err(SplitPrepErr::TlbTimeout);
                 }
                 let had_small = self.find_child(p0, i0).is_some();
-                let Some(pt) = self.attach_small_table(p0, i0) else {
+                let Some(pt) = (if self.v1 {
+                    self.find_or_alloc_child(0, i0, 1)
+                } else {
+                    self.attach_small_table(p0, i0)
+                }) else {
                     return Err(SplitPrepErr::NoMemory);
                 };
                 if !had_small {
@@ -2090,6 +2252,7 @@ impl SysmemPageTree {
         Ok(())
     }
 
+
     /// Shared boundary pre-split helper: splits partial 2 MiB boundaries when `allow_2m_split` is
     /// set and partial 64 KiB boundaries using `tlb`.
     fn prepare_unmap_boundaries_opt(
@@ -2099,10 +2262,36 @@ impl SysmemPageTree {
         allow_2m_split: bool,
         tlb: SplitTlb,
     ) -> (Result<(), SplitPrepErr>, bool) {
-        if !self.active || length == 0 || self.v1 {
+        if !self.active || length == 0 {
             return (Ok(()), false);
         }
         let mut changed = false;
+        if self.v1 {
+            if self.v1_big_128k {
+                return (Ok(()), false);
+            }
+            if let Err(err) = self.prepare_partial_unmap_at(base, length, false, tlb, &mut changed)
+            {
+                return (Err(err), changed);
+            }
+            let end_inclusive = base.saturating_add(length - 1);
+            let tail_64k = end_inclusive & !(PAGE_64K - 1);
+            if tail_64k > base {
+                let tail_64k_remain = end_inclusive - tail_64k + 1;
+                if tail_64k_remain < PAGE_64K
+                    && let Err(err) = self.prepare_partial_unmap_at(
+                        tail_64k,
+                        tail_64k_remain,
+                        false,
+                        tlb,
+                        &mut changed,
+                    )
+                {
+                    return (Err(err), changed);
+                }
+            }
+            return (Ok(()), changed);
+        }
         let head_partial_2m = allow_2m_split && ((base & (PAGE_2M - 1)) != 0 || length < PAGE_2M);
         if let Err(err) =
             self.prepare_partial_unmap_at(base, length, head_partial_2m, tlb, &mut changed)
@@ -2144,6 +2333,7 @@ impl SysmemPageTree {
         }
         (Ok(()), changed)
     }
+
 
     /// Pre-splits any 2 MiB or 64 KiB PTE covering the partial head or tail boundaries of
     /// `[base, base + length)` into 4 KiB PTEs without modifying any mapped translations
@@ -2339,6 +2529,23 @@ impl SysmemPageTree {
                 let remain_in_pt = slots - u64::from(pte_idx);
                 let remain_pages = (length - cur).div_ceil(PAGE_4K);
                 let n = remain_pages.min(remain_in_pt);
+                if !self.v1_big_128k
+                    && let Some(bp) = self.find_big_child(0, pde_idx)
+                {
+                    // Partial head/tail 64 KiB slots were pre-split above. Clear
+                    // only fully covered big leaves here, keeping boundary neighbours.
+                    let first_full_big = u64::from(pte_idx).div_ceil(16);
+                    let end_full_big = (u64::from(pte_idx) + n) / 16;
+                    if end_full_big > first_full_big
+                        && !self.zero64_batch(
+                            bp,
+                            (first_full_big as u32) * 8,
+                            (end_full_big - first_full_big) as u32,
+                        )
+                    {
+                        return false;
+                    }
+                }
                 if let Some(table) = self.find_child(0, pde_idx)
                     && !self.zero64_batch(table, u32::from(pte_idx) * 8, n as u32)
                 {
@@ -3278,15 +3485,21 @@ fn map_peer_bar1(
     };
     let mut cur = 0u64;
     while cur < length {
+        let Some(addr) = bus.checked_add(cur) else {
+            return Err((cur, status::INVALID_ARGUMENT));
+        };
+        if tree.v1 && !mmu_v1::sys_non_coherent_phys_fits(addr) {
+            return Err((cur, status::INVALID_ARGUMENT));
+        }
         if !tree.v1
             && (base + cur) & (PAGE_2M - 1) == 0
-            && (bus + cur) & (PAGE_2M - 1) == 0
+            && addr & (PAGE_2M - 1) == 0
             && length - cur >= PAGE_2M
         {
             // Peer BAR1 is PCIe MMIO: use SYSTEM_NON_COHERENT_MEMORY (aperture=3) so SM reads
             // do not issue coherent snoops that stall/return 0xFFFFFFFF (#522).
             let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-                bus + cur,
+                addr,
                 p,
                 false,
                 mmu_v2::PTE_KIND_PITCH,
@@ -3301,7 +3514,7 @@ fn map_peer_bar1(
             }
         }
         let pte = tree.encode_pte_sys_non_coherent_4k_kind(
-            bus + cur,
+            addr,
             p,
             false,
             mmu_v2::PTE_KIND_PITCH,
@@ -3318,6 +3531,30 @@ fn map_peer_bar1(
 /// On OOM, unmaps every page mapped during this attempt and returns `false` so
 /// the caller can fail the bind while leaving `tree.globals_mapped = false` for retry.
 #[inline(never)]
+/// Returns whether `[base, base + length)` overlaps one of the GPU's fixed global GR
+/// context-buffer VA intervals (or the requested range overflows).
+fn overlaps_global_ctx_buffers(
+    base: u64,
+    length: u64,
+    globals: &[(u64, u64, u64); 3],
+) -> bool {
+    if length == 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(length) else {
+        return true;
+    };
+    globals.iter().any(|&(g_va, _g_phys, g_size)| {
+        if g_va == 0 || g_size == 0 {
+            return false;
+        }
+        let Some(g_end) = g_va.checked_add(g_size) else {
+            return true;
+        };
+        base < g_end && end > g_va
+    })
+}
+
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
@@ -3561,6 +3798,94 @@ static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 /// pages published (for rollback accounting on failure).
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
+fn map_vram_64k_run_v1(
+    tree: &mut SysmemPageTree,
+    va: u64,
+    phys: u64,
+    count_64k: usize,
+    is_peer_vram: bool,
+    pid: u8,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+) -> (usize, Option<NvStatus>) {
+    if count_64k == 0
+        || !tree.active
+        || !tree.v1
+        || tree.v1_big_128k
+        || (va >> mmu_v1::NUM_VA_BITS) != 0
+        || (va & (PAGE_64K - 1)) != 0
+        || (phys & (PAGE_64K - 1)) != 0
+    {
+        return (0, None);
+    }
+    let (pde_idx, big_idx) = mmu_v1::va_indices_big(va, false);
+    let start_big = usize::from(big_idx);
+    let remain_in_pde = mmu_v1::big_pt_slots() - start_big;
+    let mut limit = count_64k.min(remain_in_pde).min(64);
+    if let Some(sp) = tree.find_child(0, pde_idx) {
+        let mut empty = 0usize;
+        while empty < limit {
+            let base_ip = ((start_big + empty) as u32) * 16;
+            if !tree.small_chunk_empty(sp, base_ip) {
+                break;
+            }
+            empty += 1;
+        }
+        limit = empty;
+    }
+    if limit == 0 {
+        return (0, None);
+    }
+    let aperture = if is_peer_vram {
+        mmu_v1::Aperture::Peer(pid)
+    } else {
+        mmu_v1::Aperture::Video
+    };
+    let mut buf = mem::MaybeUninit::<[u64; 64]>::uninit();
+    let base_ptr = buf.as_mut_ptr().cast::<u64>();
+    let mut n = 0usize;
+    while n < limit {
+        let Some(p) = (n as u64)
+            .checked_mul(PAGE_64K)
+            .and_then(|off| phys.checked_add(off))
+        else {
+            break;
+        };
+        if !mmu_v1::phys_fits(aperture, p) {
+            break;
+        }
+        let raw = if is_peer_vram {
+            tree.encode_pte_peer_4k_kind(p, pid, prot, cached, kind)
+        } else {
+            tree.encode_pte_4k_kind(p, true, prot, cached, kind)
+        };
+        let pte = tree.convert_pte(raw);
+        unsafe { ptr::write(base_ptr.add(n), pte) };
+        n += 1;
+    }
+    if n == 0 {
+        return (0, Some(status::INVALID_ARGUMENT));
+    }
+    let vals = unsafe { slice::from_raw_parts(base_ptr.cast_const(), n) };
+    if let Some(bp) = tree.find_big_child(0, pde_idx) {
+        if !tree.write64_batch(bp, (start_big as u32) * 8, vals) {
+            return (0, Some(status::NO_MEMORY));
+        }
+        return (n, None);
+    }
+    let Some(bp) = tree.alloc_big_child_with_pte(0, pde_idx, start_big as u32, vals[0], false)
+    else {
+        // Big-page promotion is optional: the caller falls back to the checked 4 KiB path.
+        return (0, None);
+    };
+    if n > 1 && !tree.write64_batch(bp, ((start_big + 1) as u32) * 8, &vals[1..]) {
+        return (1, Some(status::NO_MEMORY));
+    }
+    (n, None)
+}
+
+#[inline(never)]
 fn map_vram_4k_run(
     tree: &mut SysmemPageTree,
     va: u64,
@@ -3583,7 +3908,22 @@ fn map_vram_4k_run(
     while done < count {
         let n = (count - done).min(64);
         for i in 0..n {
-            let p = phys + ((done + i) as u64) * PAGE_4K;
+            let Some(p) = ((done + i) as u64)
+                .checked_mul(PAGE_4K)
+                .and_then(|off| phys.checked_add(off))
+            else {
+                return done;
+            };
+            if tree.v1 {
+                let aperture = if is_peer_vram {
+                    mmu_v1::Aperture::Peer(pid)
+                } else {
+                    mmu_v1::Aperture::Video
+                };
+                if !mmu_v1::phys_fits(aperture, p) {
+                    return done;
+                }
+            }
             let raw = if is_peer_vram {
                 tree.encode_pte_peer_4k_kind(p, pid, prot, cached, kind)
             } else {
@@ -3639,6 +3979,17 @@ fn map_external_sysmem_batched(
         let count = remain_total.min(remain_in_window).min(buf.len() as u64) as usize;
         let batch = &mut buf[..count];
         if !page_dma_batch(done / PAGE_4K, batch) {
+            return Err(ExternalHostMapFailure {
+                status: status::INVALID_ARGUMENT,
+                stage: c"host-dma",
+                mapped_bytes: done,
+            });
+        }
+        if tree.v1
+            && batch.iter().any(|&dma| {
+                !mmu_v1::phys_fits(mmu_v1::Aperture::SystemCoherent, dma)
+            })
+        {
             return Err(ExternalHostMapFailure {
                 status: status::INVALID_ARGUMENT,
                 stage: c"host-dma",
@@ -4107,6 +4458,12 @@ impl Backend for KernelUvmBackend {
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
+        }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
         let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
             attributes.mapping_type,
@@ -4227,6 +4584,34 @@ impl Backend for KernelUvmBackend {
                         while seg_off < seg_len {
                             let va = base + cur + seg_off;
                             let phys = seg_phys + seg_off;
+                            if tree.v1
+                                && !tree.v1_big_128k
+                                && (va & (PAGE_64K - 1)) == 0
+                                && (phys & (PAGE_64K - 1)) == 0
+                                && (seg_len - seg_off) >= PAGE_64K
+                            {
+                                let remain_64k = ((seg_len - seg_off) / PAGE_64K) as usize;
+                                let (written_64k, err_64k) = map_vram_64k_run_v1(
+                                    tree,
+                                    va,
+                                    phys,
+                                    remain_64k,
+                                    is_peer_vram,
+                                    pid,
+                                    prot,
+                                    cached,
+                                    kind,
+                                );
+                                let chunk_bytes = (written_64k as u64) * PAGE_64K;
+                                seg_off += chunk_bytes;
+                                mapped_bytes = mapped_bytes.saturating_add(chunk_bytes);
+                                if let Some(st) = err_64k {
+                                    return Err(st);
+                                }
+                                if written_64k > 0 {
+                                    continue;
+                                }
+                            }
                             if !tree.v1
                                 && (va & (PAGE_2M - 1)) == 0
                                 && (phys & (PAGE_2M - 1)) == 0
@@ -4870,6 +5255,12 @@ impl Backend for KernelUvmBackend {
         }
         if has_pending_unmap_overlap(tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
+        }
+        if tree.v1 {
+            let globals = unsafe { rmapi_node::global_ctx_buffers_phys(tree.gpu_id) };
+            if overlaps_global_ctx_buffers(base, length, &globals) {
+                return Ok(status::INVALID_ARGUMENT);
+            }
         }
         let pages = length / PAGE_4K;
         for i in 0..pages {
@@ -12114,6 +12505,26 @@ mod tests {
     }
 
     #[test]
+    fn maxwell_global_context_buffer_overlap_is_rejected() {
+        let globals = [
+            (0x0000_00f0_0000_6000, 0x1000_0000, 0x2000),
+            (0x0000_00f0_0020_0000, 0x1001_0000, 0x2_0000),
+            (0x0000_00f0_0100_0000, 0, 0),
+        ];
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_0000, 0x1_0000, &globals));
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_7000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_5000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_8000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0100_0000, PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(u64::MAX - PAGE_4K + 1, 2 * PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(
+            0x2000_0000,
+            PAGE_4K,
+            &[(u64::MAX - PAGE_4K + 1, 0x1000, 2 * PAGE_4K), (0, 0, 0), (0, 0, 0)],
+        ));
+    }
+
+    #[test]
     fn maxwell_mmu_v1_two_level_tree_maps_batches_and_unmaps_both_modes() {
         for big_128k in [false, true] {
             let mut pools = SemaphorePoolTable::new();
@@ -12265,5 +12676,402 @@ mod tests {
             assert!(!tree.v1_big_128k);
             pools.pools.clear_and_free();
         }
+    }
+
+    #[test]
+    fn maxwell_mmu_v1_rejects_unrepresentable_phys_and_global_va_overlap() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.v1 = true;
+        tree.v1_big_128k = false;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        let va = 0x2000_0000u64;
+        // Sysmem >= 40 bits rejected before encoding or writing any PTE.
+        assert!(!tree.map_page_4k(va, 1u64 << 40, false, Protection::ReadWriteAtomic, false));
+        assert!(!tree.map_page_4k_in(
+            va,
+            1u64 << 40,
+            Protection::ReadWriteAtomic,
+            false,
+            SplitTlb::Locked,
+        ));
+        assert_eq!(read_pte_v1(&tree, va), 0);
+        assert!(tree.map_page_4k_in(
+            va,
+            (1u64 << 40) - PAGE_4K,
+            Protection::ReadWriteAtomic,
+            false,
+            SplitTlb::Locked,
+        ));
+        assert_ne!(read_pte_v1(&tree, va), 0);
+
+        // Video and peer >= 37 bits rejected before encoding or writing any PTE.
+        let va_vid = 0x2001_0000u64;
+        assert!(!tree.map_page_4k(va_vid, 1u64 << 37, true, Protection::ReadWriteAtomic, true));
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                (1u64 << 37) - PAGE_4K,
+                2,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            0
+        );
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                1u64 << 37,
+                1,
+                true,
+                1,
+                Protection::ReadWrite,
+                false,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            0
+        );
+        assert_eq!(read_pte_v1(&tree, va_vid), 0);
+        assert_eq!(
+            map_vram_4k_run(
+                &mut tree,
+                va_vid,
+                (1u64 << 37) - PAGE_4K,
+                1,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            1
+        );
+        assert_ne!(read_pte_v1(&tree, va_vid), 0);
+
+        // Batched external sysmem map rejects >= 40-bit DMA addresses without writing PTEs.
+        let va_batch = 0x2002_0000u64;
+        let err = map_external_sysmem_batched(
+            &mut tree,
+            va_batch,
+            2 * PAGE_4K,
+            Protection::ReadWriteAtomic,
+            false,
+            mmu_v1::PTE_KIND_PITCH,
+            |_, out| {
+                out[0] = 0x1000_0000;
+                out[1] = 1u64 << 40;
+                true
+            },
+        );
+        assert_eq!(err.unwrap_err().status, status::INVALID_ARGUMENT);
+        assert_eq!(read_pte_v1(&tree, va_batch), 0);
+        assert_eq!(read_pte_v1(&tree, va_batch + PAGE_4K), 0);
+
+        // Peer BAR1 map on v1 rejects >= 40-bit and overflowing bus addresses without writing PTEs.
+        let va_peer_bar1 = 0x2003_0000u64;
+        assert_eq!(
+            map_peer_bar1(
+                &mut tree,
+                va_peer_bar1,
+                1u64 << 40,
+                PAGE_4K,
+                Protection::ReadWriteAtomic,
+            ),
+            Err((0, status::INVALID_ARGUMENT))
+        );
+        assert_eq!(
+            map_peer_bar1(
+                &mut tree,
+                va_peer_bar1,
+                u64::MAX - PAGE_4K + 1,
+                2 * PAGE_4K,
+                Protection::ReadWrite,
+            ),
+            Err((0, status::INVALID_ARGUMENT))
+        );
+        assert_eq!(read_pte_v1(&tree, va_peer_bar1), 0);
+
+        // Global GR context buffer overlap detection (covers exact, partial, 64 KiB spanning,
+        // adjacent, zero-size, and overflow cases).
+        let globals = [
+            (0x0000_00f0_0000_6000, 0x1000_0000, 0x2000),
+            (0x0000_00f0_0020_0000, 0x1001_0000, 0x2_0000),
+            (0x0000_00f0_0100_0000, 0, 0),
+        ];
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_0000, 0x1_0000, &globals));
+        assert!(overlaps_global_ctx_buffers(0x0000_00f0_0000_7000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_5000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0000_8000, PAGE_4K, &globals));
+        assert!(!overlaps_global_ctx_buffers(0x0000_00f0_0100_0000, PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(u64::MAX - PAGE_4K + 1, 2 * PAGE_4K, &globals));
+        assert!(overlaps_global_ctx_buffers(
+            0x2000_0000,
+            PAGE_4K,
+            &[(u64::MAX - PAGE_4K + 1, 0x1000, 2 * PAGE_4K), (0, 0, 0), (0, 0, 0)],
+        ));
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn maxwell_mmu_v1_64k_big_dual_pde_split_and_unmap() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.v1 = true;
+        tree.v1_big_128k = false;
+        assert_eq!(tree.alloc_page(0), Some(0));
+
+        // 1. Upper-half big PT indexing (big_idx = 1023) proves table_bytes == 8192 (1024 entries).
+        let pde_span = 64u64 * 1024 * 1024;
+        let va_hi = pde_span - PAGE_64K;
+        let phys_hi = 0x0_4000_0000u64;
+        let (n, err) = map_vram_64k_run_v1(
+            &mut tree,
+            va_hi,
+            phys_hi,
+            1,
+            false,
+            0,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v1::PTE_KIND_PITCH,
+        );
+        assert_eq!((n, err), (1, None));
+        let bp = tree.find_big_child(0, 0).expect("v1 big pt");
+        assert_eq!(tree.pages.as_slice()[bp].bytes, mmu_v1::big_pt_bytes());
+        assert_eq!(tree.pages.as_slice()[bp].bytes, 8192);
+        let expected_hi = mmu_v1::make_pte(
+            mmu_v1::Aperture::Video,
+            phys_hi,
+            Protection::ReadWriteAtomic,
+            true,
+        );
+        assert_eq!(tree.read64(bp, 1023 * 8), Some(expected_hi));
+        let bp_phys = tree.pages.as_slice()[bp].phys;
+        assert_eq!(
+            tree.read64(0, 0),
+            Some(mmu_v1::make_pde(Some((bp_phys, false)), None))
+        );
+
+        // 2. Dual PDE preservation: attaching small PT at PDE 0 preserves the big half.
+        let va_small = 0x0002_0000u64;
+        assert!(tree.map_page_4k(
+            va_small,
+            0x0_5000_0000,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+        ));
+        let sp = tree.find_child(0, 0).expect("v1 small pt");
+        let sp_phys = tree.pages.as_slice()[sp].phys;
+        assert_eq!(
+            tree.read64(0, 0),
+            Some(mmu_v1::make_pde(
+                Some((bp_phys, false)),
+                Some((sp_phys, false))
+            ))
+        );
+        // small_chunk_empty blocks 64 KiB promotion over live 4 KiB PTE at va_small.
+        let (n_blocked, err_blocked) = map_vram_64k_run_v1(
+            &mut tree,
+            va_small,
+            0x0_6000_0000,
+            1,
+            false,
+            0,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v1::PTE_KIND_PITCH,
+        );
+        assert_eq!((n_blocked, err_blocked), (0, None));
+        assert_eq!(tree.read64(bp, 2 * 8), Some(0));
+
+        // 3. Reverse dual PDE preservation: small PT first, then big PT at PDE 1.
+        let va_p1_small = pde_span;
+        let va_p1_big = pde_span + 4 * PAGE_64K;
+        assert!(tree.map_page_4k(
+            va_p1_small,
+            0x0_5100_0000,
+            true,
+            Protection::ReadWriteAtomic,
+            true,
+        ));
+        let sp1 = tree.find_child(0, 1).expect("p1 small pt");
+        let sp1_phys = tree.pages.as_slice()[sp1].phys;
+        let (n_p1, err_p1) = map_vram_64k_run_v1(
+            &mut tree,
+            va_p1_big,
+            0x0_7000_0000,
+            2,
+            true,
+            3,
+            Protection::ReadWrite,
+            true,
+            mmu_v1::PTE_KIND_PITCH,
+        );
+        assert_eq!((n_p1, err_p1), (2, None));
+        let bp1 = tree.find_big_child(0, 1).expect("p1 big pt");
+        let bp1_phys = tree.pages.as_slice()[bp1].phys;
+        assert_eq!(
+            tree.read64(0, 8),
+            Some(mmu_v1::make_pde(
+                Some((bp1_phys, false)),
+                Some((sp1_phys, false))
+            ))
+        );
+        let peer_pte = mmu_v1::make_pte(
+            mmu_v1::Aperture::Peer(3),
+            0x0_7000_0000,
+            Protection::ReadWrite,
+            true,
+        );
+        assert_eq!(tree.read64(bp1, 4 * 8), Some(peer_pte));
+        assert_eq!(
+            tree.read64(bp1, 5 * 8),
+            Some(mmu_v1::make_pte(
+                mmu_v1::Aperture::Peer(3),
+                0x0_7001_0000,
+                Protection::ReadWrite,
+                true,
+            ))
+        );
+
+        // 4. Two-phase split on Maxwell v1: intermediate PTE is 0x2 (PTE_PRIVILEGE_TRUE).
+        assert!(!tree.split_64k_if_valid(
+            0,
+            1,
+            va_p1_big + PAGE_4K,
+            sp1,
+            true,
+            SplitTlb::Unavailable
+        ));
+        assert_eq!(tree.read64(bp1, 4 * 8), Some(peer_pte));
+        assert!(!tree.tlb_rollback_pending);
+
+        let bp1_cpu = tree.pages.as_slice()[bp1].cpu as usize;
+        let sp1_cpu = tree.pages.as_slice()[sp1].cpu as usize;
+        let obs = std::rc::Rc::new(std::cell::RefCell::new(Vec::<u64>::new()));
+        {
+            let _tlb = TlbInvalidateGuard::fails();
+            let o = obs.clone();
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                o.borrow_mut()
+                    .push(unsafe { ptr::read_volatile((bp1_cpu as *const u64).add(4)) });
+            });
+            assert!(!tree.split_64k_if_valid(
+                0,
+                1,
+                va_p1_big + PAGE_4K,
+                sp1,
+                true,
+                SplitTlb::Locked
+            ));
+            assert!(tree.tlb_rollback_pending);
+            assert_eq!(
+                tree.ensure_ready(),
+                Err(nv_rs_core::rmapi::status::TIMEOUT)
+            );
+            assert!(tree.tlb_rollback_pending);
+        }
+        assert_eq!(*obs.borrow(), vec![mmu_v1::unmapped_pte(PAGE_64K), peer_pte]);
+        assert_eq!(tree.read64(bp1, 4 * 8), Some(peer_pte));
+
+        obs.borrow_mut().clear();
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            let o = obs.clone();
+            let _hook = TlbInvalidateHookGuard::install(move || {
+                o.borrow_mut()
+                    .push(unsafe { ptr::read_volatile((bp1_cpu as *const u64).add(4)) });
+                assert_eq!(
+                    unsafe { ptr::read_volatile((sp1_cpu as *const u64).add(4 * 16)) },
+                    0
+                );
+            });
+            assert!(tree.split_64k_if_valid(
+                0,
+                1,
+                va_p1_big + PAGE_4K,
+                sp1,
+                true,
+                SplitTlb::Locked
+            ));
+        }
+        assert_eq!(*obs.borrow(), vec![0x2]);
+        assert_eq!(tree.read64(bp1, 4 * 8), Some(0));
+        for sub in 0..16usize {
+            let expected = if sub == 1 {
+                0
+            } else {
+                mmu_v1::split_64k_pte(peer_pte, sub)
+            };
+            assert_eq!(tree.read64(sp1, ((4 * 16 + sub) * 8) as u32), Some(expected));
+        }
+
+        // 5. Partial unmap across PDE 0 -> PDE 1 boundary clears full big slots and splits tail.
+        let (n_cross, err_cross) = map_vram_64k_run_v1(
+            &mut tree,
+            va_hi - PAGE_64K,
+            0x0_4100_0000,
+            1,
+            false,
+            0,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v1::PTE_KIND_PITCH,
+        );
+        assert_eq!((n_cross, err_cross), (1, None));
+        let (n_p1_0, err_p1_0) = map_vram_64k_run_v1(
+            &mut tree,
+            pde_span + PAGE_64K,
+            0x0_4200_0000,
+            2,
+            false,
+            0,
+            Protection::ReadWriteAtomic,
+            true,
+            mmu_v1::PTE_KIND_PITCH,
+        );
+        assert_eq!((n_p1_0, err_p1_0), (2, None));
+        {
+            let _tlb = TlbInvalidateGuard::completes();
+            assert!(tree.unmap_range_in(va_hi, PAGE_64K + PAGE_64K + PAGE_4K, SplitTlb::Locked));
+        }
+        assert_eq!(tree.read64(bp, 1022 * 8).unwrap() & 1, 1); // untouched
+        assert_eq!(tree.read64(bp, 1023 * 8), Some(0)); // cleared full 64K
+        assert_eq!(tree.read64(bp1, 1 * 8), Some(0)); // tail split into small_pt
+        assert_eq!(tree.read64(sp1, 16 * 8), Some(0)); // unmapped first 4K of tail
+        assert_eq!(tree.read64(sp1, (16 + 1) * 8).unwrap() & 1, 1); // preserved second 4K
+        assert_eq!(tree.read64(bp1, 2 * 8).unwrap() & 1, 1); // untouched
+
+        // 6. Unrepresentable >= 37-bit VRAM phys rejected by map_vram_64k_run_v1.
+        assert_eq!(
+            map_vram_64k_run_v1(
+                &mut tree,
+                pde_span + 16 * PAGE_64K,
+                1u64 << 37,
+                1,
+                false,
+                0,
+                Protection::ReadWriteAtomic,
+                true,
+                mmu_v1::PTE_KIND_PITCH,
+            ),
+            (0, Some(status::INVALID_ARGUMENT))
+        );
+
+        tree.destroy(&mut pools);
+        pools.pools.clear_and_free();
     }
 }
