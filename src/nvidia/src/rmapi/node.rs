@@ -7836,11 +7836,10 @@ mod version_negotiation_tests {
         // not been published. The first-open path must still retry the full snapshot.
         assert!(node.gpu_needs_attach_registers(0));
 
-        node.gpus.facts_mut(0xb300).unwrap().gr_fs =
-            Some(crate::rmapi::gpu::GrFloorsweeping {
-                gpc_mask: 0x3f,
-                tpc_masks: [0x0f; 8],
-            });
+        node.gpus.facts_mut(0xb300).unwrap().gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x0f; 8],
+        });
         assert!(!node.gpu_needs_attach_registers(0));
     }
 
