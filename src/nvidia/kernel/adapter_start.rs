@@ -1175,7 +1175,17 @@ fn teardown_bar2(
         default_us,
         deadline_ns: 0,
     };
-    let torn_down = if runtime_retirement.is_some() {
+    let recovered = crate::gpu::pramin_recover_if_dirty(
+        pci,
+        io.registers,
+        |g, value| g.write(PRAMIN_WINDOW_REGISTER, value).is_ok(),
+        |g| g.read(PRAMIN_WINDOW_REGISTER).ok(),
+    );
+    let torn_down = if !recovered {
+        Err(bar2_setup::Error::Register(
+            nv_rs_abi::NvStatus::INVALID_LOCK_STATE,
+        ))
+    } else if runtime_retirement.is_some() {
         bar2_setup::unbind_checked(&mut io)
     } else {
         match io.registers.try_lock_pramin() {
