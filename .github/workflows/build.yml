@@ -187,7 +187,7 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: |
           set -euo pipefail
-          pin=$(sed -n 's/^channel *= *"\\([^"]*\\)".*/\\1/p' rust-toolchain.toml)
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
           test -n "$pin"
           rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
           rustc --version | grep -q "^rustc $pin"
