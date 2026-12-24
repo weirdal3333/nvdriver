@@ -1074,6 +1074,12 @@ pub extern "C" fn nv_rs_ga10x_set_power_source(
     -19
 }
 
+/// Guest no-op for the GA10x NVPCF notification hook. The EDU guest has no GA10x
+/// RM notification path; this mirrors the empty `nv_rs_edu_guest` implementation in
+/// `src/nvidia/kernel/lib.rs` while satisfying the ACPI adapter's optional callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
+
 /// Guest stub of the GA10x ACPI D-notifier aux power-state hook (0x2080_2092); same `-19`
 /// answer as `nv_rs_ga10x_set_power_source`.
 #[unsafe(no_mangle)]
