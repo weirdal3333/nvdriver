@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Guard the Maxwell USERD/BAR1 teardown ordering used by headless GM200."""
 from pathlib import Path
-import re
 import unittest
 
 
@@ -19,11 +18,11 @@ class MaxwellUserdLifetimeTests(unittest.TestCase):
         )
         body = source[start:end]
 
-        guard = re.search(r"if !retired\\s*\\{\\s*return Err\\(-5\\);\\s*\\}", body)
-        self.assertIsNotNone(guard, "failed engine retirement must abort teardown")
+        guard = body.index("if !retired")
+        self.assertIn("return Err(-5);", body[guard:guard + 100])
         unbind = body.index("crate::evo_display::unregister_pre_gsp_display(gpu_id)")
         self.assertLess(
-            guard.end(),
+            guard,
             unbind,
             "BAR1/USERD must remain installed while engine retirement is unconfirmed",
         )
