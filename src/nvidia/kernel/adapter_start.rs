@@ -3784,9 +3784,9 @@ fn gm200_write_gr_lsf_slot(
     kind: nv_rs_core::gpu::lsf_image::Kind,
     slot: usize,
     wpr_start: u64,
-    start_offset: u64,
+    start_offset: u32,
     wpr_blob: &mut [u8],
-) -> Result<u64, i32> {
+) -> Result<u32, i32> {
     use nv_rs_core::gpu::{
         gr_images::{Architecture, Images},
         lsf_entry::{BootstrapOwner, Entry, Policy},
