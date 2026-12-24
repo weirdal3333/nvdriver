@@ -1,6 +1,44 @@
 //! Guest-only actual Linux DMA + Rust MMU construction test. No GPU root install.
 #![no_std]
 #![allow(dead_code)]
+
+/*
+ * The EDU guest links a deliberately reduced kernel surface: no live RM engine
+ * or GM200 PMU implementation is included. These type-compatible stubs satisfy
+ * the shared adapter/RM-node source while keeping both hardware paths absent.
+ */
+#[cfg(nv_rs_edu_guest)]
+mod gm200_pmu_script {
+    pub(crate) struct StoreGuard;
+
+    impl StoreGuard {
+        pub(crate) const fn empty() -> Self {
+            Self
+        }
+
+        pub(crate) fn save_layout_with_surface(
+            &mut self,
+            _layout: nv_rs_core::gpu::pmu_init::Layout,
+            _dmem_bytes: u32,
+            _pmu_surface: u64,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+
+        pub(crate) fn mark_stopped(&mut self) {}
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+mod rmapi_engine {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum UvmVasFreeOutcome {
+        Freed,
+        NotApplicable,
+        Deferred,
+        EnqueueFailed,
+    }
+}
 #[path = "../../src/nvidia/kernel/acr_bringup.rs"]
 mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
