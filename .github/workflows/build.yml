@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master]
+    branches: [master, ci/gm200-activity-observer-review]
   workflow_dispatch:
 
 permissions:
