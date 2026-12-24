@@ -6285,6 +6285,27 @@ impl LiveEngine {
                     break;
                 }
             };
+            // Validate the physical address before allocating or publishing a page table.
+            // Invalid inputs must not consume a 128 KiB small-page table just to be rejected.
+            let phys = match phys_fn(p) {
+                Ok(a) => a,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let fits = if is_video {
+                nv_rs_core::uvm::mmu_v1::phys_fits(
+                    nv_rs_core::uvm::mmu_v1::Aperture::Video,
+                    phys,
+                )
+            } else {
+                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
+            };
+            if (phys & 0xfff) != 0 || !fits {
+                err_st = status::INVALID_ARGUMENT;
+                break;
+            }
             let pde_addr = pdb + u64::from(walk.pde_index) * 8;
             let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
                 Ok(v) => v,
@@ -6370,25 +6391,6 @@ impl LiveEngine {
                 }
                 pt
             };
-            let phys = match phys_fn(p) {
-                Ok(a) => a,
-                Err(st) => {
-                    err_st = st;
-                    break;
-                }
-            };
-            let fits = if is_video {
-                nv_rs_core::uvm::mmu_v1::phys_fits(
-                    nv_rs_core::uvm::mmu_v1::Aperture::Video,
-                    phys,
-                )
-            } else {
-                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
-            };
-            if (phys & 0xfff) != 0 || !fits {
-                err_st = status::INVALID_ARGUMENT;
-                break;
-            }
             let pte_addr = pt_small + u64::from(walk.small_pte_index) * 8;
             let prev = match self.uvm_read_pde_checked(pte_addr) {
                 Ok(v) => v,
@@ -22149,6 +22151,9 @@ mod tests {
         }
 
         fn install_for(token: *mut c_void) -> Self {
+            // Each MockPraminGuard represents a fresh fake PCI device. Do not carry
+            // the prior test's fail-closed PRAMIN latch across reused test tokens.
+            crate::gpu::pramin_set_dirty(token, false);
             let mut mock = MockPramin::new();
             mock.forward_pci_command = token != (0x1000 as *mut c_void);
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(mock));
@@ -22169,6 +22174,7 @@ mod tests {
         fn drop(&mut self) {
             ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
+            crate::gpu::pramin_set_dirty(self.0, false);
         }
     }
 
@@ -27023,6 +27029,19 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(next_pte)), 0);
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].va, va + 0x1000);
+
+        // The injected PRAMIN restore fault must latch the aperture dirty. Recover
+        // it only by explicitly writing and verifying the original window (zero in
+        // this fresh mock) before attempting another page-table transaction.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            0,
+            |(), window| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, window).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
 
         assert_eq!(
             eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
