@@ -11331,7 +11331,9 @@ impl LiveEngine {
             self.pramin_zero_checked(wr_buf, 0x2_0000).map_err(|_| -5)?;
             self.pramin_zero_checked(rd_buf, 0x2_0000).map_err(|_| -5)?;
             let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
+            let old_gpc_ctrl = self.read_pri_register(0x41_88b0).ok_or(-5)?;
             let new_ctrl = (old_ctrl & !0x0006_0000) | 0x0004_0000;
+            let new_gpc_ctrl = mirror_gpcs_mmu_debug_size(old_gpc_ctrl, new_ctrl);
             let wr_val = ((wr_buf >> 12) as u32) << 4;
             let rd_val = ((rd_buf >> 12) as u32) << 4;
             self.pci_write32_checked(0x10_0cc4, new_ctrl)
@@ -11340,7 +11342,7 @@ impl LiveEngine {
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x10_0ccc, rd_val)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, new_ctrl)
+            self.pci_write32_checked(0x41_88b0, new_gpc_ctrl)
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x41_88b4, wr_val)
                 .map_err(|_| -5)?;
@@ -21528,6 +21530,13 @@ pub(crate) const fn default_space_vram_pte(
     volatile: bool,
 ) -> u64 {
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, pte_kind, read_only, volatile)
+}
+
+
+/// Mirrors only the MMU debug buffer-size field from FB into GPCS, preserving GPCS-local bits.
+#[inline]
+fn mirror_gpcs_mmu_debug_size(gpcs_ctrl: u32, fb_ctrl: u32) -> u32 {
+    (gpcs_ctrl & !0x0006_0000) | (fb_ctrl & 0x0006_0000)
 }
 
 #[cfg(test)]
@@ -33733,5 +33742,18 @@ mod tests {
         assert!(eng.video_ctx_blocks.is_empty());
         assert!(eng.free_vaspace_page_dir(0, pdb_new));
         eng.clear_and_free();
+    }    
+    #[test]
+    fn maxwell_gpcs_mmu_debug_ctrl_preserves_unrelated_bits() {
+        const SIZE_MASK: u32 = 0x0006_0000;
+        let prior_gpcs = 0x4000_5678 | 0x0002_0000;
+        let framebuffer = 0x8000_1234 | 0x0004_0000;
+
+        let actual = mirror_gpcs_mmu_debug_size(prior_gpcs, framebuffer);
+
+        assert_eq!(actual & !SIZE_MASK, prior_gpcs & !SIZE_MASK);
+        assert_eq!(actual & SIZE_MASK, framebuffer & SIZE_MASK);
+        assert_ne!(actual, framebuffer);
     }
+
 }
