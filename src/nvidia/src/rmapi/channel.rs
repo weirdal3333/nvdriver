@@ -4997,6 +4997,9 @@ impl<A: RmAlloc> Table<A> {
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
         let mut needs_runlist_removal = false;
         let mut had_bound = false;
+        // A failed disable means the channel can be loaded again after preemption. Treat the
+        // recovery as unconfirmed and retain every binding until a later retry disables it.
+        let mut disabled = true;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if !ch.retire_pending && ch.client == client && ch.group == group_handle {
@@ -5010,7 +5013,7 @@ impl<A: RmAlloc> Table<A> {
                     if ch.bound {
                         had_bound = true;
                     }
-                    let _ = engine.disable(gpu, chid);
+                    disabled &= engine.disable(gpu, chid) == status::OK;
                 }
             }
         }
@@ -5034,7 +5037,8 @@ impl<A: RmAlloc> Table<A> {
         //    prior `on_runlist` flag if staging fails before submission, and retain
         //    `runlist_removal_state = 1` if submission fails without confirmation so a
         //    subsequent close/recovery must still confirm a replacement runlist image.
-        let mut removal_confirmed = preempt_confirmed;
+        // A member that remains enabled can be loaded again after the preempt.
+        let mut removal_confirmed = preempt_confirmed && disabled;
         if removal_confirmed && needs_runlist_removal {
             if engine.runlist_wait(gpu, runlist) == status::OK {
                 for idx in 0..self.channels.len() {
