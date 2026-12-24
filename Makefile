@@ -91,6 +91,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
 	cd $(ROOT) && python3 tests/vm/test_guest_module_build.py
+	cd $(ROOT) && python3 tests/vm/test_maxwell_userd_lifetime.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
