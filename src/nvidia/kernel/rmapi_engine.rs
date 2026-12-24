@@ -24781,6 +24781,18 @@ mod tests {
             m.fail_pramin_win_read_armed = false;
             m.fail_tlb_flush = true;
         });
+        // The failed rollback restore above must leave PRAMIN latched dirty. Recover the
+        // original aperture with a checked write/readback before the next page-table read;
+        // clearing mock fault injection alone must not bypass the production fail-closed latch.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            0,
+            |(), window| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, window).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
         eng.retry_unresolved_pt_detaches_for_pdb(pde3);
         assert!(eng.free_pt_4k.is_empty());
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
