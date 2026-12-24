@@ -5116,6 +5116,7 @@ fn poll_legacy_ina3221(
 }
 
 /// Retry a retained pre-boost baseline before applying a new GM200 clock mode.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_pending_gm200_clocks(lease: &GpuLease) -> bool {
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
@@ -5167,6 +5168,7 @@ fn sample_gm200_mclk_override(lease: &GpuLease, gm200: bool) -> u32 {
 
 /// Restore retained GM200 clocks during runtime retirement. The caller refreshes telemetry
 /// after this helper returns and releases its register lease.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_gm200_runtime_clocks_locked(g: &mut LockedGpuRegisters) -> Option<i32> {
     if let Some(mut saved) = g.retained_gm200_clocks() {
@@ -5188,6 +5190,7 @@ fn restore_gm200_runtime_clocks_locked(g: &mut LockedGpuRegisters) -> Option<i32
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
 fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
     match unsafe { lease.lock_register_io() } {
         Ok(mut g) => restore_gm200_runtime_clocks_locked(&mut g),
@@ -5500,6 +5503,7 @@ fn memclk_error_code(err: crate::gm200_pmu_script::MemclkRunError) -> u32 {
 ///
 /// Kept out of the large Pascal pre-GSP startup routine so VBIOS/clock-policy
 /// temporaries do not push that routine beyond the kernel Rust stack-frame budget.
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
     // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
