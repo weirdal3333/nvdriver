@@ -131,6 +131,8 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: make modules
         run: make modules
+      - name: guest EDU test module build (Rust backing, MODPOST, and final link)
+        run: sh tools/vm/build_guest_test.sh
       - name: Diagnose Rust object codegen failures
         if: failure()
         shell: bash
