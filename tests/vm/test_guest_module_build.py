@@ -309,9 +309,9 @@ class GuestModuleBuildTests(unittest.TestCase):
                            if "ld -r --gc-sections" in line)
         objcopy_line = next(line for line in script_text.splitlines()
                             if line.lstrip().startswith("objcopy "))
-        self.assertIn('-o "$OUT/rust_backing.o_binary.tmp.$"', linker_line)
-        self.assertIn('"$OUT/rust_backing.o_binary.tmp.$"', objcopy_line)
-        self.assertIn('mv -f "$OUT/rust_backing.o_binary.tmp.$" "$OUT/rust_backing.o_binary"',
+        self.assertIn('-o "$OUT/rust_backing.o_binary.tmp.$$"', linker_line)
+        self.assertIn('"$OUT/rust_backing.o_binary.tmp.$$"', objcopy_line)
+        self.assertIn('mv -f "$OUT/rust_backing.o_binary.tmp.$$" "$OUT/rust_backing.o_binary"',
                       script_text)
 
     def test_guest_backing_exports_and_anchors_the_ga10x_power_symbols(self):
