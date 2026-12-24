@@ -3778,6 +3778,76 @@ fn gm200_write_segments_ls_slot(
 }
 
 #[inline(never)]
+fn gm200_write_gr_lsf_slot(
+    netlist: &nv_rs_core::gpu::gr_netlist::Netlist<'_>,
+    assets: nv_rs_core::gpu::lsf_image::Assets<'_>,
+    kind: nv_rs_core::gpu::lsf_image::Kind,
+    slot: usize,
+    wpr_start: u64,
+    start_offset: u64,
+    wpr_blob: &mut [u8],
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::{
+        gr_images::{Architecture, Images},
+        lsf_entry::{BootstrapOwner, Entry, Policy},
+        lsf_image::Plan,
+    };
+
+    // Keep only one selected GR plan and LSF entry live at a time. The guest EDU
+    // validation build includes this path in a separate Rust backing object; holding
+    // FECS and GPCCS plans together exceeded its fixed-frame safety limit.
+    let images = Images::from_selected(netlist, 3, Architecture::Falcon).map_err(|_| -22)?;
+    let plan = Plan::selected_gv100(&images, kind, assets, 1, false).map_err(|_| -22)?;
+    let policy = Policy {
+        bootstrap_owner: BootstrapOwner::None,
+        falcon_3a2: false,
+        owner_513: false,
+    };
+    let mut entry = Entry::from_plan(&plan, policy);
+    let placement = entry.place(start_offset).map_err(|_| -22)?;
+    let mandatory_end = usize::try_from(placement.next_offset).map_err(|_| -22)?;
+    if mandatory_end > wpr_blob.len() || mandatory_end > GM200_WPR1_BYTES as usize {
+        return Err(-12);
+    }
+
+    let header_start = slot.checked_mul(24).ok_or(-22)?;
+    let header_end = header_start.checked_add(24).ok_or(-22)?;
+    let lsb_offset = usize::try_from(placement.lsb_offset).map_err(|_| -22)?;
+    if header_end > lsb_offset
+        || lsb_offset
+            .checked_add(240)
+            .is_none_or(|end| end > wpr_blob.len())
+    {
+        return Err(-22);
+    }
+    {
+        let (header_area, rest) = wpr_blob.split_at_mut(lsb_offset);
+        entry
+            .write_headers(&mut header_area[header_start..header_end], &mut rest[..240], true)
+            .map_err(|_| -22)?;
+    }
+
+    let image_start = usize::try_from(placement.image_offset).map_err(|_| -22)?;
+    let image_len = usize::try_from(entry.image_bytes()).map_err(|_| -22)?;
+    let image_end = image_start.checked_add(image_len).ok_or(-22)?;
+    if image_end > wpr_blob.len() {
+        return Err(-12);
+    }
+    plan.assemble(&mut wpr_blob[image_start..image_end]).map_err(|_| -22)?;
+
+    let boot_start = usize::try_from(placement.bootloader_data_offset).map_err(|_| -22)?;
+    let boot_end = boot_start.checked_add(84).ok_or(-22)?;
+    if boot_end > wpr_blob.len() {
+        return Err(-22);
+    }
+    entry
+        .write_boot_descriptor(wpr_start, 0, None, &mut wpr_blob[boot_start..boot_end])
+        .map_err(|_| -22)?;
+
+    Ok(placement.next_offset)
+}
+
+#[inline(never)]
 fn gm200_compose_wpr1(
     guard: &mut LockedGpuRegisters,
     pack: &nv_rs_core::gpu::firmware_pack::Pack<'_>,
@@ -3785,10 +3855,9 @@ fn gm200_compose_wpr1(
     scratch: &mut Gm200GrScratch,
 ) -> Result<(usize, u32, u32, Option<u64>, Option<u64>), i32> {
     use nv_rs_core::gpu::{
-        gr_images::{Architecture, Images},
         gr_netlist::{Limits as NetLimits, Netlist},
         lsf_entry::{self, BootstrapOwner, Entry, Loader, Policy},
-        lsf_image::{Assets, Kind, Plan, Signature},
+        lsf_image::{Assets, Kind, Signature},
         pmu_ls_start,
     };
 
@@ -3811,7 +3880,7 @@ fn gm200_compose_wpr1(
     )
     .map_err(|_| -22)?;
     // Validate required golden-context replay regions (4: 8B sw_bundle_init, 5: 12B sw_ctx_load,
-    // 7: 8B sw_method_init) and optional region 6 (8B sw_nonctx) BEFORE any MMU/PMC write or WPR1 lock.
+    // 7: 8B sw_method_init) and optional region 6 (8B sw_nonctx) before any MMU/PMC write or WPR1 lock.
     let r4 = netlist.get(4).ok_or(-22)?;
     let r5 = netlist.get(5).ok_or(-22)?;
     let r7 = netlist.get(7).ok_or(-22)?;
@@ -3829,40 +3898,13 @@ fn gm200_compose_wpr1(
             return Err(-22);
         }
     }
-    let images = Images::from_selected(&netlist, 3, Architecture::Falcon).map_err(|_| -22)?;
-
-    let fecs_plan = Plan::selected_gv100(
-        &images,
-        Kind::Fecs,
-        Assets {
-            bootloader: &scratch.fecs_bl[..scratch.fecs_bl_len],
-            metadata: &scratch.fecs_meta[..scratch.fecs_meta_len],
-            signature: &scratch.fecs_sig[..scratch.fecs_sig_len],
-        },
-        1,
-        false,
-    )
-    .map_err(|_| -22)?;
-    let gpccs_plan = Plan::selected_gv100(
-        &images,
-        Kind::Gpccs,
-        Assets {
-            bootloader: &scratch.gpccs_bl[..scratch.gpccs_bl_len],
-            metadata: &scratch.gpccs_meta[..scratch.gpccs_meta_len],
-            signature: &scratch.gpccs_sig[..scratch.gpccs_sig_len],
-        },
-        1,
-        false,
-    )
-    .map_err(|_| -22)?;
 
     let policy = Policy {
-        bootstrap_owner: BootstrapOwner::None, // 0 = PMU
+        bootstrap_owner: BootstrapOwner::None,
         falcon_3a2: false,
         owner_513: false,
     };
-    // Validate PMU LS Loader ranges stay within both `app_size` and the decoded PMU image,
-    // and ensure derived LSB header sizes (`Entry::write_headers`) cannot overflow or underflow.
+    // Validate PMU LS Loader ranges stay within both app_size and the decoded PMU image.
     {
         let img = u64::from(pmu_img_bytes);
         let app_size = u64::from(pmu_loader.app_size);
@@ -3915,8 +3957,6 @@ fn gm200_compose_wpr1(
         }
     }
     let mut pmu_entry = Entry::from_loader(pmu_sig, pmu_loader, pmu_img_bytes, policy);
-    let mut fecs_entry = Entry::from_plan(&fecs_plan, policy);
-    let mut gpccs_entry = Entry::from_plan(&gpccs_plan, policy);
     let has_nvdec = scratch.nvdec_sig_len != 0
         && scratch.nvdec_hdr_len != 0
         && pack.descriptor(GM200_NVDEC_LS_UCODE_DESC).is_some();
@@ -3926,15 +3966,42 @@ fn gm200_compose_wpr1(
     let client_count: u16 = 3 + u16::from(has_nvdec) + u16::from(has_nvenc);
     let cursor = lsf_entry::initial_cursor(client_count, 0).map_err(|_| -22)?;
     let pmu_pl = pmu_entry.place(cursor).map_err(|_| -22)?;
-    let fecs_pl = fecs_entry.place(pmu_pl.next_offset).map_err(|_| -22)?;
-    let gpccs_pl = gpccs_entry.place(fecs_pl.next_offset).map_err(|_| -22)?;
-    let mandatory_end = gpccs_pl.next_offset as usize;
-    if mandatory_end > scratch.wpr_blob.len() || mandatory_end > GM200_WPR1_BYTES as usize {
-        return Err(-12);
-    }
 
+    // Clear the destination before the two helpers compose FECS and GPCCS in-place.
     for b in scratch.wpr_blob.iter_mut() {
         *b = core::hint::black_box(0);
+    }
+    let fecs_assets = Assets {
+        bootloader: &scratch.fecs_bl[..scratch.fecs_bl_len],
+        metadata: &scratch.fecs_meta[..scratch.fecs_meta_len],
+        signature: &scratch.fecs_sig[..scratch.fecs_sig_len],
+    };
+    let fecs_next = gm200_write_gr_lsf_slot(
+        &netlist,
+        fecs_assets,
+        Kind::Fecs,
+        1,
+        wpr_start,
+        pmu_pl.next_offset,
+        &mut scratch.wpr_blob,
+    )?;
+    let gpccs_assets = Assets {
+        bootloader: &scratch.gpccs_bl[..scratch.gpccs_bl_len],
+        metadata: &scratch.gpccs_meta[..scratch.gpccs_meta_len],
+        signature: &scratch.gpccs_sig[..scratch.gpccs_sig_len],
+    };
+    let gpccs_next = gm200_write_gr_lsf_slot(
+        &netlist,
+        gpccs_assets,
+        Kind::Gpccs,
+        2,
+        wpr_start,
+        fecs_next,
+        &mut scratch.wpr_blob,
+    )?;
+    let mandatory_end = usize::try_from(gpccs_next).map_err(|_| -22)?;
+    if mandatory_end > scratch.wpr_blob.len() || mandatory_end > GM200_WPR1_BYTES as usize {
+        return Err(-12);
     }
 
     let pmu_hwcfg = guard.read(pmu_ls_start::HWCFG)?;
@@ -3942,22 +4009,13 @@ fn gm200_compose_wpr1(
         return Err(-5);
     }
     let pmu_args_off = gm200_pmu_args_offset(pmu_ls_start::dmem_bytes(pmu_hwcfg))?;
-    // Write WPR headers (PMU slot 0, FECS slot 1, GPCCS slot 2) and LSB headers.
+    // Write PMU slot 0 header and LSB header.
     {
         let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(pmu_pl.lsb_offset as usize);
         pmu_entry
             .write_headers(&mut hdr_area[0..24], &mut rest[0..240], true)
             .map_err(|_| -22)?;
-        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(fecs_pl.lsb_offset as usize);
-        fecs_entry
-            .write_headers(&mut hdr_area[24..48], &mut rest[0..240], true)
-            .map_err(|_| -22)?;
-        let (hdr_area, rest) = scratch.wpr_blob.split_at_mut(gpccs_pl.lsb_offset as usize);
-        gpccs_entry
-            .write_headers(&mut hdr_area[48..72], &mut rest[0..240], true)
-            .map_err(|_| -22)?;
     }
-    // Unpack PMU LS image directly into WPR blob and write its 84-byte boot descriptor.
     let pmu_decoded = gm200_unpack_tagged(
         pack,
         GM200_PMU_LS_BUNDLE,
@@ -3978,44 +4036,13 @@ fn gm200_compose_wpr1(
                 [pmu_pl.bootloader_data_offset as usize..pmu_pl.bootloader_data_offset as usize + 84],
         )
         .map_err(|_| -22)?;
-    // Assemble FECS & GPCCS images and write 84-byte boot descriptors.
-    fecs_plan
-        .assemble(
-            &mut scratch.wpr_blob[fecs_pl.image_offset as usize
-                ..fecs_pl.image_offset as usize + fecs_entry.image_bytes() as usize],
-        )
-        .map_err(|_| -22)?;
-    fecs_entry
-        .write_boot_descriptor(
-            wpr_start,
-            0,
-            None,
-            &mut scratch.wpr_blob[fecs_pl.bootloader_data_offset as usize
-                ..fecs_pl.bootloader_data_offset as usize + 84],
-        )
-        .map_err(|_| -22)?;
-    gpccs_plan
-        .assemble(
-            &mut scratch.wpr_blob[gpccs_pl.image_offset as usize
-                ..gpccs_pl.image_offset as usize + gpccs_entry.image_bytes() as usize],
-        )
-        .map_err(|_| -22)?;
-    gpccs_entry
-        .write_boot_descriptor(
-            wpr_start,
-            0,
-            None,
-            &mut scratch.wpr_blob[gpccs_pl.bootloader_data_offset as usize
-                ..gpccs_pl.bootloader_data_offset as usize + 84],
-        )
-        .map_err(|_| -22)?;
 
     let mut next_slot = 3usize;
     let (after_nvdec, nvdec_wpr_addr) = if has_nvdec {
         let res = gm200_write_segments_ls_slot(
             pack,
             wpr_start,
-            gpccs_pl.next_offset,
+            gpccs_next,
             next_slot,
             false,
             scratch,
@@ -4025,7 +4052,7 @@ fn gm200_compose_wpr1(
         }
         res
     } else {
-        (gpccs_pl.next_offset, None)
+        (gpccs_next, None)
     };
     let (end_off, nvenc_wpr_addr) = if has_nvenc {
         let res = gm200_write_segments_ls_slot(
@@ -4059,7 +4086,6 @@ fn gm200_compose_wpr1(
         nvenc_wpr_addr,
     ))
 }
-
 #[inline(never)]
 fn gm200_boot_acr_and_fecs(
     pci: *mut core::ffi::c_void,
