@@ -21532,7 +21532,6 @@ pub(crate) const fn default_space_vram_pte(
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, pte_kind, read_only, volatile)
 }
 
-
 /// Mirrors only the MMU debug buffer-size field from FB into GPCS, preserving GPCS-local bits.
 #[inline]
 fn mirror_gpcs_mmu_debug_size(gpcs_ctrl: u32, fb_ctrl: u32) -> u32 {
@@ -33742,7 +33741,8 @@ mod tests {
         assert!(eng.video_ctx_blocks.is_empty());
         assert!(eng.free_vaspace_page_dir(0, pdb_new));
         eng.clear_and_free();
-    }    
+    }
+
     #[test]
     fn maxwell_gpcs_mmu_debug_ctrl_preserves_unrelated_bits() {
         const SIZE_MASK: u32 = 0x0006_0000;
