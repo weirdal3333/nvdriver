@@ -303,6 +303,17 @@ class GuestModuleBuildTests(unittest.TestCase):
                            if line.startswith("nv_rs_edu_test-y :="))
             self.assertIn("acpi_power_adapter.o", objects.split())
 
+    def test_guest_backing_linker_and_objcopy_share_pid_temp_path(self):
+        script_text = (ROOT / "tools/vm/build_guest_test.sh").read_text(encoding="utf-8")
+        linker_line = next(line for line in script_text.splitlines()
+                           if "ld -r --gc-sections" in line)
+        objcopy_line = next(line for line in script_text.splitlines()
+                            if line.lstrip().startswith("objcopy "))
+        self.assertIn('-o "$OUT/rust_backing.o_binary.tmp.$"', linker_line)
+        self.assertIn('"$OUT/rust_backing.o_binary.tmp.$"', objcopy_line)
+        self.assertIn('mv -f "$OUT/rust_backing.o_binary.tmp.$" "$OUT/rust_backing.o_binary"',
+                      script_text)
+
     def test_guest_backing_exports_and_anchors_the_ga10x_power_symbols(self):
         # acpi_power_adapter.c calls GA10x power hooks and the NVPCF notification hook.
         # The EDU module links rust_backing.o, not the production crate root, so the guest
