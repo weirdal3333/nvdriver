@@ -18,7 +18,13 @@ FIXTURE = r"""
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+
+/* Kernel logging is inert in this extracted host-side fixture, but retain
+ * format checking and argument references so -Werror sees the same types. */
+#define pr_info(...) do { if (0) (void)fprintf(stderr, __VA_ARGS__); } while (0)
+#define pr_info_once(...) do { if (0) (void)fprintf(stderr, __VA_ARGS__); } while (0)
 
 typedef uint32_t u32;
 typedef uint64_t u64;
