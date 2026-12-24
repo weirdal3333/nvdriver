@@ -3162,6 +3162,36 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// A channel whose disable failed can be loaded again after the preempt. The recovery does not
+/// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
+#[test]
+fn rc_recovery_keeps_a_channel_whose_disable_failed() {
+    let mut world = f17_world();
+    let channel = world.id(CH0);
+    let unbind = format!("unbind ch={channel:x}");
+    let recover = |world: &mut World| {
+        let channels = &mut world.node.classes.channels;
+        let faulted = channels.channel(world.client, CH0).unwrap();
+        world.engine.take();
+        let recovered = channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            faulted.gpu,
+            faulted.instance.address,
+            31,
+            1,
+        );
+        assert!(recovered.is_some());
+        let in_use = channels.group(world.client, TSG).unwrap().in_use;
+        (world.engine.take().contains(&unbind), in_use)
+    };
+
+    world.engine.fail = Some(("disable", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    world.engine.fail = None;
+    assert_eq!(recover(&mut world), (true, false));
+}
+
 #[test]
 fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     let mut world = World::new();
