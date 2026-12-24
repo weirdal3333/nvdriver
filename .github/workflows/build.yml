@@ -131,22 +131,6 @@ jobs:
           rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
       - name: make modules
         run: make modules
-      - name: Diagnose Rust object codegen failures
-        if: failure()
-        shell: bash
-        run: |
-          set +e
-          obj=kernel-open/nvidia/nv-rust.o_binary
-          if [ ! -f "$obj" ]; then
-            echo "Rust object not present; build failed before object generation."
-            exit 0
-          fi
-          echo "::group::Forbidden Rust copy-helper call sites"
-          objdump -dr "$obj" | grep -n -B18 -A10 -E 'memcpy|memset|memmove' || true
-          echo "::endgroup::"
-          echo "::group::GOT relocations"
-          readelf -rW "$obj" | grep -n -B3 -A3 -E 'GOT|GOTOFF|GOTPC' || true
-          echo "::endgroup::"
       - name: IBT rule status of this module
         # make modules runs tools/check_kernel_module.py, which writes this
         # report. A green job is not IBT coverage when the flag is false.
