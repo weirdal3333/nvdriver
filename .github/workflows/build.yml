@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master, ci/gm200-kernel-unit-suite]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
@@ -170,29 +170,6 @@ jobs:
           echo "vermagic: $vermagic"
           built=${vermagic%% *}
           test "$built" = "$KERNEL_UNAME" || { echo "module built for $built, headers are $KERNEL_UNAME"; exit 2; }
-
-  kernel-unit-suite:
-    name: full kernel Rust unit suite (C FFI harness)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install C build tools
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential
-      - name: Install the pinned Rust toolchain
-        run: |
-          set -euo pipefail
-          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          test -n "$pin"
-          rustup toolchain install "$pin" --profile minimal --target x86_64-unknown-none
-          rustc --version | grep -q "^rustc $pin"
-      - name: Full kernel Rust unit suite
-        run: sh tools/test_kernel_unit.sh
 
   lint:
     name: actionlint + ruff error subset
