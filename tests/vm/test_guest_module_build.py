@@ -304,13 +304,16 @@ class GuestModuleBuildTests(unittest.TestCase):
             self.assertIn("acpi_power_adapter.o", objects.split())
 
     def test_guest_backing_exports_and_anchors_the_ga10x_power_symbols(self):
-        # acpi_power_adapter.c's CONFIG_ACPI && CONFIG_X86 branch calls two GA10x power hooks
-        # that src/nvidia/kernel/lib.rs answers with -19 in the nv_rs_edu_guest build. The EDU
-        # module links rust_backing.o, not that crate root, so tests/vm/rust_backing.rs must
-        # export both stubs and the ld -r --gc-sections line must keep them with -u anchors.
+        # acpi_power_adapter.c calls GA10x power hooks and the NVPCF notification hook.
+        # The EDU module links rust_backing.o, not the production crate root, so the guest
+        # backing must export no-op/-19 stubs and ld -r --gc-sections must keep them with -u anchors.
         script_text = (ROOT / "tools/vm/build_guest_test.sh").read_text(encoding="utf-8")
         backing_text = (ROOT / "tests/vm/rust_backing.rs").read_text(encoding="utf-8")
-        for symbol in ("nv_rs_ga10x_set_power_source", "nv_rs_ga10x_set_aux_power_state"):
+        for symbol in (
+            "nv_rs_ga10x_set_power_source",
+            "nv_rs_ga10x_set_aux_power_state",
+            "nv_rs_ga10x_nvpcf_event",
+        ):
             self.assertIn(f"-u {symbol}", script_text, f"{symbol} has no -u anchor")
             self.assertRegex(
                 backing_text,
