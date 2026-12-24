@@ -4599,10 +4599,14 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
-            crate::evo_display::unregister_pre_gsp_display(gpu_id);
+            // The compute-only and display-backed Maxwell USERD windows must remain mapped
+            // until the PFIFO/GR engine confirms retirement. If retirement is quarantined,
+            // keep the BAR1 slot and PCI lease intact so the retry path can finish teardown
+            // without leaving live USERD references pointed at an unbound aperture.
             if !retired {
                 return Err(-5);
             }
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
         }
         Ok(())
