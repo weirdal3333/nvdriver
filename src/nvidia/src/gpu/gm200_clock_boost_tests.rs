@@ -1402,6 +1402,21 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     assert!(restore_m40_hub_plls(&mut io, &mut saved, &mut |_| {}));
     assert_eq!(io.regs, snap);
 
+    // 2a. The core governor restores SPPLL0 to 405 MHz before hub teardown.
+    // Hub teardown must restore only its SPPLL1 field and must not replay the
+    // hub snapshot's earlier 540 MHz SPPLL0 divider over the core baseline.
+    let mut shared_div = MockHubRegs::new(0x50);
+    let mut shared_saved =
+        enable_m40_hub_plls(&mut shared_div, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {})
+            .expect("hub PLLs must enable with shared SYS divider");
+    shared_div.regs.insert(SYS_ALT_DIV, 0x8710_0002);
+    assert!(restore_m40_hub_plls(
+        &mut shared_div,
+        &mut shared_saved,
+        &mut |_| {}
+    ));
+    assert_eq!(shared_div.regs.get(&SYS_ALT_DIV), Some(&0x8710_0002));
+
     // 2b. Explicit mode checks: hub1=979.84 MHz, hub5=864.0 MHz, hub11=980.53 MHz (stock 580).
     for (mode, expected_ltc) in [(1, 0x0001_4b1f), (5, 0x0001_200f), (11, 0x0001_2e13)] {
         let mut m = MockHubRegs::new(0x50);
