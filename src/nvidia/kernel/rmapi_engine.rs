@@ -2469,6 +2469,11 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
+#[inline]
+fn pramin_window_readback_matches(readback: u32, expected: u32) -> bool {
+    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) && readback == expected
+}
+
 #[inline(never)]
 fn pramin_select_window_checked_pci(pci: *mut c_void, win: u32) -> Result<(), NvStatus> {
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(win) {
@@ -2476,7 +2481,7 @@ fn pramin_select_window_checked_pci(pci: *mut c_void, win: u32) -> Result<(), Nv
     }
     pci_write32_checked(pci, PRAMIN_WIN_REG, win)?;
     let readback = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
-    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) || readback != win {
+    if !pramin_window_readback_matches(readback, win) {
         return Err(status::INVALID_STATE);
     }
     Ok(())
@@ -4151,13 +4156,11 @@ impl LiveEngine {
                     cur_win = win;
                 }
                 match self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff)) {
-                    Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
-                        slot.write(v);
-                    }
-                    Ok(_) => {
-                        res = Err(status::INVALID_STATE);
-                        break;
-                    }
+                    // PRAMIN_BASE is a window onto raw VRAM, not a status register: every
+                    // 32-bit pattern is valid payload, including values that resemble PRI
+                    // fault sentinels. Check the selected window register after the chunk
+                    // instead of interpreting the copied context bytes as register status.
+                    Ok(v) => slot.write(v),
                     Err(st) => {
                         res = Err(st);
                         break;
@@ -4166,6 +4169,17 @@ impl LiveEngine {
             }
             if res.is_err() {
                 break;
+            }
+            match self.pci_read32_checked(PRAMIN_WIN_REG) {
+                Ok(readback) if pramin_window_readback_matches(readback, cur_win) => {}
+                Ok(_) => {
+                    res = Err(status::INVALID_STATE);
+                    break;
+                }
+                Err(st) => {
+                    res = Err(st);
+                    break;
+                }
             }
             cur_win = u32::MAX;
             for (i, slot) in buf.iter().take(chunk).enumerate() {
@@ -21543,6 +21557,15 @@ mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pramin_window_readback_rejects_fault_words_and_mismatched_windows() {
+        let expected = 0x0000_1234;
+        assert!(pramin_window_readback_matches(expected, expected));
+        assert!(!pramin_window_readback_matches(expected + 1, expected));
+        assert!(!pramin_window_readback_matches(u32::MAX, expected));
+        assert!(!pramin_window_readback_matches(0xbadf_1234, expected));
+    }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
