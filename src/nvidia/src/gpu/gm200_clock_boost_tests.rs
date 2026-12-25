@@ -1836,10 +1836,21 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     let dvfs1 = *sdm.regs.get(&GPC_DVFS1).unwrap();
     assert_ne!(dvfs1 & GPC_DVFS1_EN_SDM, 0);
     assert_eq!(dvfs1 & GPC_DVFS1_EN_DFS, 0);
+    assert_eq!(
+        dvfs1 & ((1 << 28) | (1 << 26)),
+        *sdm_snap.get(&GPC_DVFS1).unwrap() & ((1 << 28) | (1 << 26)),
+        "static SDM mode must preserve unrelated GM200 DVFS control bits"
+    );
     assert!(!sdm_saved.napll_active);
     assert!(sdm_saved.napll_cfg2_touched);
     assert_eq!(restore_gm200_clocks(&mut sdm, &mut sdm_saved, |_| {}), Ok(()));
-    assert_eq!(sdm.regs, sdm_snap);
+    let mut sdm_expected = sdm_snap.clone();
+    // DFS_CAL_DONE (bit 31) is hardware read-only and may clear when EN_DFS is disabled.
+    sdm_expected.insert(
+        GPC_DVFS1,
+        *sdm_expected.get(&GPC_DVFS1).unwrap() & !GPC_DVFS1_DFS_CAL_DONE,
+    );
+    assert_eq!(sdm.regs, sdm_expected);
 
     // Fractional mode refuses an unapproved low VID0 before writing any registers.
     let mut sdm_low_v = MockNapllRegs::new(0x3c);
