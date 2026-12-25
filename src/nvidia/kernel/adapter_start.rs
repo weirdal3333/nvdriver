@@ -5518,7 +5518,7 @@ fn enable_gm200_m40_hub_state(
             .ok()
             .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
         else {
-            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            let restore_failed = restore_gm200_m40_hub_state_locked(pci, &mut g).is_some();
             unsafe {
                 nv_rs_bringup_note(
                     pci,
@@ -6563,13 +6563,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 return Err(act_err);
             }
+            #[cfg(not(nv_rs_edu_guest))]
             let mut gm200_m40_p0_hub_ready = true;
-            let mut gm200_m40_p0_vid_active = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut gm200_m40_p0_vid_active = unsafe { nv_rs_gm200_p0_hub() != 0 || nv_rs_gm200_hub2() != 0 };
+            #[cfg(not(nv_rs_edu_guest))]
             if profile.id == ChipId::Gm200
                 && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
             {
                 match prepare_gm200_m40_hub_state(pci, lease, pci_device) {
-                    Ok(active) => gm200_m40_p0_vid_active = active,
+                    Ok(active) => gm200_m40_p0_vid_active = active || gm200_m40_p0_vid_active,
                     Err(error) => {
                         gm200_m40_p0_hub_ready = false;
                         unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, error as u32) };
