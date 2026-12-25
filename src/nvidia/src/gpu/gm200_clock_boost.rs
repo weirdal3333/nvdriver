@@ -3029,9 +3029,7 @@ pub fn restore_m40_hub_plls(
         } else {
             false
         };
-        if sys_div_restored
-            && rd(io, SYS_ALT_SRC).is_some_and(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
-        {
+        if sys_div_restored && rd(io, SYS_ALT_SRC).is_some_and(|v| (v & SYS_SOURCE_PLL_BIT) == 0) {
             saved.sys_mux_touched = false;
         } else {
             ok = false;
