@@ -1367,7 +1367,7 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes += 1;
-            if self.fail_restore && offset == SEL_VCO && value == 5 {
+            if self.fail_restore && offset == SEL_VCO && value == 1 {
                 return Err(NvStatus(0x22));
             }
             let mut v = value;
