@@ -5615,7 +5615,7 @@ impl Gm200M40RuntimeGovernors {
         // Without the hub path, auto starts from the stock/low GPC clock.
         let hub_state_managed = hub_configured && hub_state_ready;
         let core_enabled = core_auto_requested
-            && core_mode == 2
+            && matches!(core_mode, 2 | 4)
             && core_target != 0
             && (!hub_configured || hub_state_ready);
         let mem_target = M40MemclkTarget::from_mhz(unsafe { nv_rs_gm200_memclk_mhz() })
@@ -6184,6 +6184,9 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
         Some(
             nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
                 requested_gpc_khz,
+            }
+            | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm {
+                requested_gpc_khz,
             },
         ) => {
             // The GTX 980 Ti-derived 1012.5 MHz default is not assumed safe on
@@ -6205,7 +6208,10 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
 
     let vbios_limits = if matches!(
         clock_mode,
-        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
+                | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm { .. }
+        )
     ) {
         use nv_rs_core::gpu::registers::RegisterIo;
         let mut prom_fault = false;
@@ -6223,7 +6229,10 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
         None
     };
     let mode_has_required_limits = match clock_mode {
-        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
+                | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm { .. }
+        ) => {
             vbios_limits.is_some()
         }
         Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
