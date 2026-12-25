@@ -5295,7 +5295,7 @@ fn enable_gm200_m40_hub_state(
         return None;
     }
     if pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
-        || !(1..=13).contains(&hub_mode)
+        || !matches!(hub_mode, 1 | 5 | 11)
         || hub2_mode > 1
     {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0001 | (hub_mode << 8) | hub2_mode) };
