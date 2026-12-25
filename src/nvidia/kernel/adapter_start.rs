@@ -5596,21 +5596,28 @@ struct Gm200M40RuntimeGovernors {
     mem_active: Option<nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget>,
     last_activity_epoch: u32,
     mem_gate_uncertain: bool,
+    core_auto_requested: bool,
+    hub_state_managed: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl Gm200M40RuntimeGovernors {
-    fn from_module_params(gpu_id: u32, force_static_core: bool) -> Self {
+    fn from_module_params(gpu_id: u32, hub_state_ready: bool) -> Self {
         use nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget;
         let core_mode = unsafe { nv_rs_gm200_core_clock_mode() };
         let core_target = unsafe { nv_rs_gm200_gpc_khz() };
-        // Forced stock P0 VID0 for the M40 hub PLLs is a temporary static-P0
-        // validation mode. Do not let the core governor return to P8 voltage
-        // while those P0 hub PLLs are still selected.
-        let core_enabled = unsafe { nv_rs_gm200_core_clock_auto() }
+        let core_auto_requested = unsafe { nv_rs_gm200_core_clock_auto() };
+        let hub_configured =
+            unsafe { nv_rs_gm200_p0_hub() != 0 || nv_rs_gm200_hub2() != 0 };
+        // When the opt-in hub path is configured, core auto is admitted only
+        // after VID0 preparation succeeds. Its initial state is high because
+        // startup applies the requested GPC boost before enabling the hub PLLs.
+        // Without the hub path, auto starts from the stock/low GPC clock.
+        let hub_state_managed = hub_configured && hub_state_ready;
+        let core_enabled = core_auto_requested
             && core_mode == 2
             && core_target != 0
-            && !force_static_core;
+            && (!hub_configured || hub_state_ready);
         let mem_target = M40MemclkTarget::from_mhz(unsafe { nv_rs_gm200_memclk_mhz() })
             .filter(|target| *target != M40MemclkTarget::Off);
         let mem_enabled = unsafe { nv_rs_gm200_memclk_auto() } && mem_target.is_some();
@@ -5621,7 +5628,7 @@ impl Gm200M40RuntimeGovernors {
         Self {
             core: nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkGovernor::new(
                 core_enabled,
-                false,
+                core_enabled && hub_state_managed,
                 core_idle_ms,
             ),
             mem: nv_rs_core::gpu::m40_memclk_governor::M40MemclkGovernor::new(
@@ -5633,6 +5640,8 @@ impl Gm200M40RuntimeGovernors {
             mem_active: None,
             last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(gpu_id),
             mem_gate_uncertain: false,
+            core_auto_requested,
+            hub_state_managed,
         }
     }
 
@@ -5701,6 +5710,58 @@ fn gm200_m40_run_memclk(
     let mut guard = unsafe { lease.lock_register_io() }
         .map_err(crate::gm200_pmu_script::MemclkRunError::PreSend)?;
     gm200_m40_run_memclk_locked(&mut guard, store, up, target)
+}
+
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn gm200_m40_core_up_transition(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    hub_state_managed: bool,
+) -> bool {
+    if hub_state_managed {
+        match prepare_gm200_m40_hub_state(
+            pci,
+            lease,
+            nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40,
+        ) {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_04c5, error as u32) };
+                return false;
+            }
+        }
+    }
+
+    if !restore_pending_gm200_clocks(lease) {
+        return false;
+    }
+    if !apply_gm200_clock_policy(lease) {
+        // If the GPC transition left a retained snapshot, restore it before
+        // returning VID0 to P8. Never lower voltage while a boosted GPC clock
+        // may still be selected.
+        let clocks_restored = restore_pending_gm200_clocks(lease);
+        if clocks_restored && hub_state_managed {
+            if let Some(error) = restore_gm200_m40_hub_state(lease) {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_04c6, error as u32) };
+            }
+        }
+        return false;
+    }
+
+    if hub_state_managed {
+        if let Some(error) = enable_gm200_m40_hub_state(
+            pci,
+            lease,
+            nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40,
+        ) {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e3, error as u32) };
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5794,7 +5855,7 @@ fn gm200_m40_governor_tick(
 
     match core_action {
         M40CoreclkAction::Up => {
-            if restore_pending_gm200_clocks(lease) && apply_gm200_clock_policy(lease) {
+            if gm200_m40_core_up_transition(pci, lease, governors.hub_state_managed) {
                 governors.core.transition_succeeded(M40CoreclkAction::Up);
             } else {
                 governors.core.transition_failed(true);
@@ -5802,9 +5863,16 @@ fn gm200_m40_governor_tick(
             }
         }
         M40CoreclkAction::Down => {
-            let restore_err = down_guard
-                .as_mut()
-                .and_then(restore_gm200_runtime_clocks_locked);
+            let restore_err = down_guard.as_mut().and_then(|guard| {
+                let clocks_restored = restore_gm200_runtime_clocks_locked(guard);
+                if clocks_restored.is_none() && governors.hub_state_managed {
+                    // The GPC clock is back at its saved baseline. Only now may
+                    // HUB2, XBAR/LTC/SYS and finally VID0 return to their boot state.
+                    restore_gm200_m40_hub_state_locked(pci, guard)
+                } else {
+                    clocks_restored
+                }
+            });
             if restore_err.is_none() {
                 governors.core.transition_succeeded(M40CoreclkAction::Down);
             } else {
@@ -6566,35 +6634,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             #[cfg(not(nv_rs_edu_guest))]
             let mut gm200_m40_p0_hub_ready = true;
             #[cfg(not(nv_rs_edu_guest))]
-            let mut gm200_m40_p0_vid_active = unsafe { nv_rs_gm200_p0_hub() != 0 || nv_rs_gm200_hub2() != 0 };
-            #[cfg(not(nv_rs_edu_guest))]
             if profile.id == ChipId::Gm200
                 && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
             {
-                match prepare_gm200_m40_hub_state(pci, lease, pci_device) {
-                    Ok(active) => gm200_m40_p0_vid_active = active || gm200_m40_p0_vid_active,
-                    Err(error) => {
-                        gm200_m40_p0_hub_ready = false;
-                        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, error as u32) };
-                    }
+                if let Err(error) = prepare_gm200_m40_hub_state(pci, lease, pci_device) {
+                    gm200_m40_p0_hub_ready = false;
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, error as u32) };
                 }
             }
             let mut gm200_m40_governors: Option<Gm200M40RuntimeGovernors> = None;
             if profile.id == ChipId::Gm200 {
                 if pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40 {
                     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-                    let governors = Gm200M40RuntimeGovernors::from_module_params(
+                    let mut governors = Gm200M40RuntimeGovernors::from_module_params(
                         gpu_id,
-                        gm200_m40_p0_vid_active,
+                        gm200_m40_p0_hub_ready,
                     );
                     if governors.any_enabled() {
-                        let core_auto = governors.core.is_enabled();
+                        // Auto with no managed hub path starts at stock and boosts
+                        // on first activity. With the hub path, startup must establish
+                        // the high GPC state before enabling the P0 hub PLLs. For a
+                        // memory-only governor, retain the configured static core mode.
+                        let apply_core_at_start =
+                            !governors.core_auto_requested || governors.core.is_high();
                         if restore_pending_gm200_clocks(lease) {
-                            // Preserve ordinary static core-clock behavior when only the
-                            // memory governor is enabled. With core auto enabled, remain at
-                            // the verified boot clock until the first valid busy sample.
-                            if !core_auto {
-                                let _ = apply_gm200_clock_policy(lease);
+                            if apply_core_at_start && gm200_m40_p0_hub_ready
+                                && !apply_gm200_clock_policy(lease)
+                            {
+                                if governors.core.is_enabled() {
+                                    governors.core.transition_failed(true);
+                                }
+                                unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, 3) };
                             }
                             gm200_m40_governors = Some(governors);
                             unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, 0) };
@@ -6602,7 +6672,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             unsafe { nv_rs_bringup_note(pci, 0x4c47_02f0, (-5i32) as u32) };
                         }
                     } else if restore_pending_gm200_clocks(lease) {
-                        let _ = apply_gm200_clock_policy(lease);
+                        // If auto was requested but its prerequisites are unavailable,
+                        // do not silently fall back to a static GPC boost.
+                        if !unsafe { nv_rs_gm200_core_clock_auto() } && gm200_m40_p0_hub_ready {
+                            let _ = apply_gm200_clock_policy(lease);
+                        }
                     }
                 } else {
                     // Keep non-M40 GM200 static clock handling unchanged, but never
@@ -6618,6 +6692,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
             {
                 if let Some(err) = enable_gm200_m40_hub_state(pci, lease, pci_device) {
+                    if let Some(governors) = gm200_m40_governors.as_mut() {
+                        if governors.hub_state_managed {
+                            governors.core.transition_failed(true);
+                        }
+                    }
                     unsafe { nv_rs_bringup_note(pci, 0x4c47_04e3, err as u32) };
                 }
             }
