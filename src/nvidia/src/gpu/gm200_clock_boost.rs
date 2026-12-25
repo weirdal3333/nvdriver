@@ -2503,7 +2503,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 && wr_verify(io, GPC_COEFF, target_coeff)
                 && rd(io, GPC_REF_SRC) == Some(ref_src)
                 && rd(io, GPC_REF_DIV) == Some(ref_div)
-                && match (vbios_check, override_coeff) {
+                && match (vbios_check, override_coeff, target_sdm_din) {
                     (Some((limits, ref_khz)), None, Some(sdm_din)) => {
                         rd(io, GPC_COEFF).is_some_and(|c| {
                             c == target_coeff
@@ -2569,13 +2569,17 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 wr(io, GPC_PLL, gpc_pll_base | PLL_ENABLE | PLL_SYNC)
                     && rd(io, GPC_PLL).is_some_and(|v| (v & PLL_ACTIVE_MASK) == PLL_ACTIVE_MASK)
                     && rd(io, GPC_COEFF) == Some(target_coeff)
-                    && (napll_active || dvfs1_matches(io, target_dvfs1, napll_coeff.is_some()))
+                    && (napll_active || dvfs1_matches(io, target_dvfs1))
                     && rd(io, GPC_REF_SRC) == Some(ref_src)
                     && rd(io, GPC_REF_DIV) == Some(ref_div)
                     && rd(io, SEL_VCO) == Some(orig_sel_vco)
                     && rd(io, GPC_ALT_SRC) == Some(orig_gpc_alt_src)
-                    && match (vbios_check, override_coeff) {
-                        (Some((limits, ref_khz)), None) => {
+                    && match (vbios_check, override_coeff, target_sdm_din) {
+                        (Some((limits, ref_khz)), None, Some(sdm_din)) => {
+                            validate_gpc_pll_sdm_coeff(ref_khz, target_coeff, sdm_din, limits)
+                                .is_ok()
+                        }
+                        (Some((limits, ref_khz)), None, None) => {
                             validate_gpc_pll_coeff(ref_khz, target_coeff, limits).is_ok()
                         }
                         _ => true,
