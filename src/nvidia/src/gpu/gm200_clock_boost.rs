@@ -2235,6 +2235,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 clamped_from_khz: 0,
                 cap_khz: limits.vpstate_boost_khz.unwrap_or(base_1x_khz),
                 record_index: 0,
+                sdm_din: None,
             }
         } else {
             let plan = plan_gpc_pll_coeff(live_ref_khz, requested_gpc_khz, limits).ok()?;
@@ -2266,6 +2267,45 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             }
             plan
         };
+        Some((limits, plan))
+    } else if let Gm200ClockMode::GpcPllSdm { requested_gpc_khz } = mode {
+        // The fractional path is a separate Tesla M40-only mode. It always requires the
+        // VBIOS voltage table, a live approved VID0 duty, and a VF floor at the selected rate.
+        let limits = vbios_limits?;
+        if pci_device != PCI_DEVICE_TESLA_M40
+            || !vid_ok
+            || (orig_gpc_pll & PLL_ACTIVE_MASK) != 0
+            || !matches!(ref_src, 3 | 0x1000_0003)
+            || ref_div != GPC_REF_DIV_405
+        {
+            return None;
+        }
+        let live_ref_khz = read_live_gpc_ref_khz(io)?;
+        let plan = plan_gpc_pll_sdm(live_ref_khz, requested_gpc_khz, limits).ok()?;
+        if validate_gpc_pll_sdm_coeff(live_ref_khz, plan.coeff, plan.sdm_din?, limits).is_err() {
+            return None;
+        }
+        let vp = limits.volt_pwm?;
+        let mut volt_fault = false;
+        let live_uv = vp.live_volt_uv(|off| match rd(io, off as u32) {
+            Some(v) => v,
+            None => {
+                volt_fault = true;
+                u32::MAX
+            }
+        });
+        let live_uv = live_uv.filter(|_| !volt_fault)?;
+        match read_prom_gpc_vf_min_volt_uv_checked(
+            |addr| rd(io, addr as u32).unwrap_or(u32::MAX),
+            plan.out_1x_khz,
+        ) {
+            VfMinLookup::MinVoltUv(vf_min_uv) => {
+                if !live_volt_meets_vf_min(live_uv, vf_min_uv) {
+                    return None;
+                }
+            }
+            VfMinLookup::Absent | VfMinLookup::MalformedOrFault => return None,
+        }
         Some((limits, plan))
     } else {
         None
