@@ -1328,9 +1328,10 @@ pub(crate) fn is_verified_m40_trigger2_residual(
     .all(|&r| read_reg(r) == Some(0x0a))
 }
 
-/// An UP transition must read back the requested memory clock within 5 MHz.
-/// Nonzero PMU completion masks are accepted only for verified M40 training
-/// residuals; all nonzero DOWN statuses continue to fail closed.
+/// Both directions must read back the expected clock within 5 MHz: the selected
+/// profile on UP and stock 405 MHz on DOWN. Nonzero PMU completion masks are
+/// accepted only for verified M40 UP training residuals; every nonzero DOWN
+/// status continues to fail closed.
 #[inline]
 fn memclk_reply_status_ok(
     is_up: bool,
@@ -1339,14 +1340,16 @@ fn memclk_reply_status_ok(
     mclk_khz: u32,
     read_reg: &mut impl FnMut(u32) -> Option<u32>,
 ) -> bool {
-    if is_up {
-        let expected_khz = target.mhz().saturating_mul(1_000);
-        if target == M40MemclkTarget::Off
-            || mclk_khz == 0
-            || mclk_khz.abs_diff(expected_khz) > 5_000
-        {
+    let expected_khz = if is_up {
+        if target == M40MemclkTarget::Off {
             return false;
         }
+        target.mhz().saturating_mul(1_000)
+    } else {
+        405_000
+    };
+    if mclk_khz == 0 || mclk_khz.abs_diff(expected_khz) > 5_000 {
+        return false;
     }
     status == 0 || (is_up && is_verified_m40_trigger2_residual(status, read_reg))
 }
@@ -1408,6 +1411,27 @@ mod tests {
         assert!(!memclk_reply_status_ok(false, 0x3f, target, measured, &mut |r| valid(r)));
         assert!(!memclk_reply_status_ok(true, 0x01, target, measured, &mut |r| valid(r)));
         assert!(!memclk_reply_status_ok(true, 0x0fff, target, 3_100_000, &mut |r| valid(r)));
+        assert!(memclk_reply_status_ok(
+            false,
+            0,
+            M40MemclkTarget::Off,
+            405_000,
+            &mut |_| None,
+        ));
+        assert!(!memclk_reply_status_ok(
+            false,
+            0,
+            M40MemclkTarget::Off,
+            measured,
+            &mut |_| None,
+        ));
+        assert!(!memclk_reply_status_ok(
+            false,
+            0x3f,
+            M40MemclkTarget::Off,
+            405_000,
+            &mut |r| valid(r),
+        ));
         assert!(!memclk_reply_status_ok(true, 0x3f, target, measured, &mut |r| {
             if r == 0x11_5974 { Some(0x0b) } else { valid(r) }
         }));
