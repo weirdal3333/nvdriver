@@ -717,8 +717,7 @@ pub fn plan_gpc_pll_sdm(
                             continue;
                         }
 
-                        let coeff =
-                            (u32::from(pl) << 16) | (u32::from(n) << 8) | u32::from(m);
+                        let coeff = (u32::from(pl) << 16) | (u32::from(n) << 8) | u32::from(m);
                         let plan = GpcPllPlan {
                             coeff,
                             m,
@@ -2436,9 +2435,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             Gm200ClockMode::GpcPllNoMclk { .. } | Gm200ClockMode::GpcPllSdm { .. },
             Some((limits, plan)),
         ) => Some((plan.coeff, Some((limits, plan.ref_khz)), plan.sdm_din)),
-        (Gm200ClockMode::LegacyFullWithMclk, _) => {
-            Some((GPC_COEFF_1012_MHZ, None, None))
-        }
+        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None, None)), 
         _ => None,
     };
 
@@ -2473,9 +2470,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 // CFG2 has a pending high byte and committed low byte. With GPCPLL inactive,
                 // seed both with the same signed SDM byte before enabling the PLL.
                 let sdm_byte = u32::from(sdm_din as u8);
-                let target_cfg2 = (orig_gpc_cfg2 & !0x0000_ffff)
-                    | (sdm_byte << 8)
-                    | sdm_byte;
+                let target_cfg2 = (orig_gpc_cfg2 & !0x0000_ffff) | (sdm_byte << 8) | sdm_byte;
                 napll_cfg2_touched = true;
                 wr_verify(io, GPC_CFG2, target_cfg2)
             } else if napll_coeff.is_some() {
@@ -2502,13 +2497,11 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 && rd(io, GPC_REF_SRC) == Some(ref_src)
                 && rd(io, GPC_REF_DIV) == Some(ref_div)
                 && match (vbios_check, override_coeff, target_sdm_din) {
-                    (Some((limits, ref_khz)), None, Some(sdm_din)) => {
-                        rd(io, GPC_COEFF).is_some_and(|c| {
+                    (Some((limits, ref_khz)), None, Some(sdm_din)) => rd(io, GPC_COEFF)
+                        .is_some_and(|c| {
                             c == target_coeff
-                                && validate_gpc_pll_sdm_coeff(ref_khz, c, sdm_din, limits)
-                                    .is_ok()
-                        })
-                    }
+                                && validate_gpc_pll_sdm_coeff(ref_khz, c, sdm_din, limits).is_ok()
+                        }),
                     (Some((limits, ref_khz)), None, None) => rd(io, GPC_COEFF).is_some_and(|c| {
                         c == target_coeff && validate_gpc_pll_coeff(ref_khz, c, limits).is_ok()
                     }),
