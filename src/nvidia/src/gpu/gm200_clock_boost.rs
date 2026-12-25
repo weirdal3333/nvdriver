@@ -2429,7 +2429,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
         });
     }
 
-    // 2. Lock GPCPLL in non-adaptive integer mode (modes 2 and 3 only).
+    // 2. Lock GPCPLL in integer mode (2/3) or static fractional SDM mode (4).
     let gpc_target_coeff = match (mode, gpc_plan) {
         (Gm200ClockMode::OneSrcOnly, _) => None,
         (
