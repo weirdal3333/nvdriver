@@ -15,7 +15,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [master, fix/gm200-pramin-copy-payload]
+    branches: [master]
   workflow_dispatch:
 
 permissions:
