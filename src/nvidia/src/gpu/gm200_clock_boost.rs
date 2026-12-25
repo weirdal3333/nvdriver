@@ -3013,8 +3013,23 @@ pub fn restore_m40_hub_plls(
 ) -> bool {
     let mut ok = true;
     if saved.sys_mux_touched {
-        if wr(io, SYS_ALT_SRC, saved.orig_sys_src)
-            && wr(io, SYS_ALT_DIV, saved.orig_sys_div)
+        // SYS_ALT_DIV is shared with the core OneSrc clock path. Hub setup only
+        // owns SPPLL1_DIV[13:8]; SPPLL0_DIV[5:0] belongs to the GPC/core clock
+        // transition. The core governor restores SPPLL0 before hub teardown, so
+        // restore only the hub-owned SPPLL1 field and preserve the live SPPLL0
+        // divider instead of replaying the pre-hub snapshot over the core restore.
+        let sys_src_restored = wr(io, SYS_ALT_SRC, saved.orig_sys_src);
+        let sys_div_restored = if sys_src_restored {
+            rd(io, SYS_ALT_DIV).is_some_and(|current| {
+                let target = (current & !ONESRC_SPPLL1_DIV_MASK)
+                    | (saved.orig_sys_div & ONESRC_SPPLL1_DIV_MASK);
+                wr(io, SYS_ALT_DIV, target)
+                    && rd(io, SYS_ALT_DIV).is_some_and(|readback| readback == target)
+            })
+        } else {
+            false
+        };
+        if sys_div_restored
             && rd(io, SYS_ALT_SRC).is_some_and(|v| (v & SYS_SOURCE_PLL_BIT) == 0)
         {
             saved.sys_mux_touched = false;
