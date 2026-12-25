@@ -74,13 +74,13 @@ static unsigned int gm200_p0_hub;
 static unsigned int gm200_hub2;
 module_param(gm200_core_clock, uint, 0444);
 MODULE_PARM_DESC(gm200_core_clock,
-                 "GM200 clock mode: 0=off (default), 1=OneSrc-only, 2=VBIOS/voltage-checked GPCPLL (requires gm200_gpc_khz on M40); 3=legacy direct MCLK (refused on M40)");
+                 "GM200 clock mode: 0=off (default), 1=OneSrc-only, 2=VBIOS/voltage-checked integer GPCPLL (requires gm200_gpc_khz on M40), 3=legacy direct MCLK (refused on M40), 4=M40 fractional GPCPLL SDM (experimental; requires gm200_gpc_khz)");
 module_param(gm200_gpc_khz, uint, 0444);
 MODULE_PARM_DESC(gm200_gpc_khz,
-                 "Requested GM200 GPC clock in 1x kHz for gm200_core_clock=2; Tesla M40 VBIOS ceiling is normally 1112000");
+                 "Requested GM200 GPC clock in 1x kHz for gm200_core_clock=2 or 4; Tesla M40 VBIOS ceiling is normally 1112000");
 module_param(gm200_core_clock_auto, bool, 0444);
 MODULE_PARM_DESC(gm200_core_clock_auto,
-                 "Tesla M40 load/idle core-clock governor; requires gm200_core_clock=2 and gm200_gpc_khz");
+                 "Tesla M40 load/idle core-clock governor; requires gm200_core_clock=2 or 4 and gm200_gpc_khz");
 module_param(gm200_core_clock_idle_ms, uint, 0444);
 MODULE_PARM_DESC(gm200_core_clock_idle_ms,
                  "Continuous idle time before Tesla M40 core downshift (500..30000 ms; default 2000)");
@@ -102,7 +102,7 @@ MODULE_PARM_DESC(gm200_hub2,
 
 unsigned int nv_rs_gm200_core_clock_mode(void)
 {
-    return gm200_core_clock <= 3u ? gm200_core_clock : 0u;
+    return gm200_core_clock <= 4u ? gm200_core_clock : 0u;
 }
 
 unsigned int nv_rs_gm200_gpc_khz(void)

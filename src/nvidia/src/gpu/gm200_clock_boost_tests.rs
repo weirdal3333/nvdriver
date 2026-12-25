@@ -295,7 +295,13 @@ fn default_off_and_unknown_modes_touch_no_registers() {
         Gm200ClockMode::from_param(3, 0),
         Some(Gm200ClockMode::LegacyFullWithMclk)
     );
-    assert_eq!(Gm200ClockMode::from_param(4, 0), None);
+    assert_eq!(
+        Gm200ClockMode::from_param(4, 1_112_000),
+        Some(Gm200ClockMode::GpcPllSdm {
+            requested_gpc_khz: 1_112_000
+        })
+    );
+    assert_eq!(Gm200ClockMode::from_param(5, 0), None);
     assert_eq!(Gm200ClockMode::from_param(u32::MAX, 1_012_500), None);
 
     let mut io = MockGm200Regs::m40_cold_boot();
@@ -312,6 +318,30 @@ fn default_off_and_unknown_modes_touch_no_registers() {
     );
     assert!(io.reads.is_empty(), "Off mode must issue zero reads");
     assert!(io.writes.is_empty(), "Off mode must issue zero writes");
+}
+
+#[test]
+fn fractional_m40_planner_selects_highest_vbios_safe_sdm_step() {
+    let limits = m40_vbios_limits();
+    let integer = plan_gpc_pll_coeff(405_000, 1_112_000, &limits)
+        .expect("integer planner retains its known-safe result");
+    assert_eq!(integer.out_1x_khz, 1_088_437);
+    assert_eq!(integer.sdm_din, None);
+
+    let fractional = plan_gpc_pll_sdm(405_000, 1_112_000, &limits)
+        .expect("fractional planner should fill the gap");
+    assert_eq!(fractional.coeff, 0x0001_2b08); // PL=1, N=43, M=8
+    assert_eq!(fractional.sdm_din, Some(13));
+    assert_eq!(fractional.out_1x_khz, 1_111_376);
+    assert!(fractional.out_1x_khz <= 1_112_000);
+    assert_eq!(
+        validate_gpc_pll_sdm_coeff(405_000, fractional.coeff, 13, &limits),
+        Ok(fractional.out_1x_khz)
+    );
+    assert!(matches!(
+        validate_gpc_pll_sdm_coeff(405_000, fractional.coeff, 14, &limits),
+        Err(GpcPlanError::ExceedsVbiosMax { .. })
+    ));
 }
 
 #[test]
@@ -1786,4 +1816,52 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     assert!(zc_notes.contains(&(0x4c47_07ab, 0xdead_0007)));
     assert_eq!(restore_gm200_clocks(&mut zc, &mut zc_saved, |_| {}), Ok(()));
     assert_eq!(zc.regs, zc_snap);
+
+    // 6. Static fractional SDM mode reaches the nearest legal sub-ceiling M40 clock,
+    //    leaves NAPLL/DFS disabled, and restores the full CFG2/DVFS1 snapshot.
+    let mut sdm = MockNapllRegs::new(0x68);
+    let sdm_snap = sdm.regs.clone();
+    let mut sdm_saved = boost_gm200_clocks_mode(
+        &mut sdm,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllSdm {
+            requested_gpc_khz: 1_112_000,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .expect("fractional SDM boost should pass VBIOS and VF checks");
+    assert_eq!(sdm.regs.get(&GPC_COEFF), Some(&0x0001_2b08));
+    assert_eq!(sdm.regs.get(&GPC_CFG2), Some(&0x0200_0d0d));
+    let dvfs1 = *sdm.regs.get(&GPC_DVFS1).unwrap();
+    assert_ne!(dvfs1 & GPC_DVFS1_EN_SDM, 0);
+    assert_eq!(dvfs1 & GPC_DVFS1_EN_DFS, 0);
+    assert_eq!(
+        dvfs1 & ((1 << 28) | (1 << 26)),
+        *sdm_snap.get(&GPC_DVFS1).unwrap() & ((1 << 28) | (1 << 26)),
+        "static SDM mode must preserve unrelated GM200 DVFS control bits"
+    );
+    assert!(!sdm_saved.napll_active);
+    assert!(sdm_saved.napll_cfg2_touched);
+    assert_eq!(
+        restore_gm200_clocks(&mut sdm, &mut sdm_saved, |_| {}),
+        Ok(())
+    );
+    // Restoring the original EN_DFS state makes the mock's read-only DFS_CAL_DONE status
+    // return to its original value, so the entire register snapshot must match exactly.
+    assert_eq!(sdm.regs, sdm_snap);
+
+    // Fractional mode refuses an unapproved low VID0 before writing any registers.
+    let mut sdm_low_v = MockNapllRegs::new(0x3c);
+    assert!(boost_gm200_clocks_mode(
+        &mut sdm_low_v,
+        PCI_DEVICE_TESLA_M40,
+        Gm200ClockMode::GpcPllSdm {
+            requested_gpc_khz: 1_112_000,
+        },
+        Some(&limits),
+        |_| {},
+    )
+    .is_none());
+    assert!(sdm_low_v.writes.is_empty());
 }

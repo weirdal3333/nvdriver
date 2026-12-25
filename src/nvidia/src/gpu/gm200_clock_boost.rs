@@ -225,6 +225,9 @@ pub enum Gm200ClockMode {
     /// `3`: upstream PR #1602 GTX 980 Ti path including direct CPU `REFMPLL` `405 -> 486 MHz`.
     /// Explicitly refused on Tesla M40 (`PCI device 0x17fd`).
     LegacyFullWithMclk,
+    /// `4`: Tesla M40-only fractional GPCPLL using the signed Maxwell SDM divider. The
+    /// selected integer N and SDM byte are VBIOS/voltage checked and restored on teardown.
+    GpcPllSdm { requested_gpc_khz: u32 },
 }
 
 impl Gm200ClockMode {
@@ -236,6 +239,7 @@ impl Gm200ClockMode {
             1 => Some(Self::OneSrcOnly),
             2 => Some(Self::GpcPllNoMclk { requested_gpc_khz }),
             3 => Some(Self::LegacyFullWithMclk),
+            4 => Some(Self::GpcPllSdm { requested_gpc_khz }),
             _ => None,
         }
     }
@@ -279,7 +283,9 @@ pub struct GpcVbiosLimits {
     pub volt_pwm: Option<VbiosVoltPwmV50>,
 }
 
-/// Verified integer `GPCPLL` plan derived strictly from [`GpcVbiosLimits`].
+/// Verified `GPCPLL` plan derived strictly from [`GpcVbiosLimits`].
+/// `sdm_din` is None for the integer-only path and Some(signed 8-bit value) when Maxwell
+/// fractional SDM is enabled in `GPCPLL_DVFS1`/`GPCPLL_CFG2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpcPllPlan {
     pub coeff: u32,
@@ -293,6 +299,7 @@ pub struct GpcPllPlan {
     pub clamped_from_khz: u32,
     pub cap_khz: u32,
     pub record_index: u8,
+    pub sdm_din: Option<i8>,
 }
 
 /// Reason `GPCPLL` planning or coefficient validation refused a configuration.
@@ -313,6 +320,9 @@ pub enum GpcPlanError {
     },
     PlOutOfRange {
         pl: u8,
+    },
+    SdmOutOfRange {
+        sdm_din: i8,
     },
     UOutOfRange {
         u_khz: u32,
@@ -516,6 +526,7 @@ pub fn plan_gpc_pll_coeff(
                             clamped_from_khz,
                             cap_khz,
                             record_index,
+                            sdm_din: None,
                         });
                     }
                 }
@@ -523,6 +534,217 @@ pub fn plan_gpc_pll_coeff(
         }
     }
     best.ok_or(GpcPlanError::NoValidSolution)
+}
+
+/// Maxwell GPCPLL signed SDM encoding: the hardware/telemetry formula is
+/// \`N_eff = N + 1/2 + SDM_DIN/32\`, with SDM_DIN stored as a signed byte in
+/// \`GPC_CFG2[7:0]\` and enabled by \`GPC_DVFS1[29]\` (see \`maxwell_clock.rs\`).
+const GPC_SDM_SCALE: u128 = 8192;
+const GPC_SDM_BYTE_MIN: i8 = -16;
+const GPC_SDM_BYTE_MAX: i8 = 16;
+
+fn check_sdm_coeff_against_record(
+    ref_khz: u32,
+    m: u8,
+    n: u8,
+    pl: u8,
+    sdm_din: i8,
+    rec: &PllInfoRecord,
+) -> Result<(u32, u32, u32, u128, u128), GpcPlanError> {
+    if m == 0 || n == 0 || pl == 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    if m < rec.min_m || m > rec.max_m {
+        return Err(GpcPlanError::MOutOfRange { m });
+    }
+    if n < rec.min_n || n > rec.max_n {
+        return Err(GpcPlanError::NOutOfRange { n });
+    }
+    if pl < rec.min_pl || pl > rec.max_pl {
+        return Err(GpcPlanError::PlOutOfRange { pl });
+    }
+    if !(GPC_SDM_BYTE_MIN..=GPC_SDM_BYTE_MAX).contains(&sdm_din) {
+        return Err(GpcPlanError::SdmOutOfRange { sdm_din });
+    }
+
+    let ref_num = u128::from(ref_khz);
+    let m_num = u128::from(m);
+    let min_u = u128::from(rec.min_u_mhz) * 1000 * m_num;
+    let max_u = u128::from(rec.max_u_mhz) * 1000 * m_num;
+    if ref_num < min_u || ref_num > max_u {
+        return Err(GpcPlanError::UOutOfRange {
+            u_khz: ref_khz / u32::from(m),
+        });
+    }
+
+    // This is the same fixed-point expression used by maxwell_clock.rs when decoding live
+    // GM200 GPCPLL clocks: (N * 8192 + (signed_sdm_byte << 8) + 4096) / 8192.
+    let n_scaled = i128::from(n) * GPC_SDM_SCALE as i128
+        + (i128::from(sdm_din) << 8)
+        + (GPC_SDM_SCALE as i128 / 2);
+    if n_scaled <= 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    let vco_num = ref_num * n_scaled as u128;
+    let vco_den = m_num * GPC_SDM_SCALE;
+    let min_vco = u128::from(rec.min_vco_mhz) * 1000 * vco_den;
+    let max_vco = u128::from(rec.max_vco_mhz) * 1000 * vco_den;
+    if vco_num < min_vco || vco_num > max_vco {
+        return Err(GpcPlanError::VcoOutOfRange {
+            vco_khz: u32::try_from(vco_num / vco_den).unwrap_or(u32::MAX),
+        });
+    }
+
+    let vco_khz = u32::try_from(vco_num / vco_den).map_err(|_| GpcPlanError::InvalidCoeff)?;
+    // Mirror maxwell_clock.rs integer truncation order: VCO, PL divider, then 2x-domain -> 1x.
+    let out_1x_khz = vco_khz / u32::from(pl) / 2;
+    let out_den = vco_den * u128::from(pl) * 2;
+    Ok((
+        ref_khz / u32::from(m),
+        vco_khz,
+        out_1x_khz,
+        vco_num,
+        out_den,
+    ))
+}
+
+/// Validates a fractional GM200 GPCPLL tuple against both VBIOS PLL records and the
+/// VPSTATE 1.0 boost ceiling. Returns the live-readback-equivalent 1x frequency in kHz.
+pub fn validate_gpc_pll_sdm_coeff(
+    ref_khz: u32,
+    coeff: u32,
+    sdm_din: i8,
+    limits: &GpcVbiosLimits,
+) -> Result<u32, GpcPlanError> {
+    let cap_khz = limits
+        .vpstate_boost_khz
+        .ok_or(GpcPlanError::MissingBoostLimit)?;
+    let min_ref_khz = u32::from(limits.ref_min_mhz).saturating_mul(1000);
+    let max_ref_khz = u32::from(limits.ref_max_mhz).saturating_mul(1000);
+    if min_ref_khz == 0
+        || max_ref_khz < min_ref_khz
+        || ref_khz < min_ref_khz
+        || ref_khz > max_ref_khz
+    {
+        return Err(GpcPlanError::RefOutOfRange {
+            ref_khz,
+            min_khz: min_ref_khz,
+            max_khz: max_ref_khz,
+        });
+    }
+    if (coeff & !0x003f_ffff) != 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    let m = (coeff & 0xff) as u8;
+    let n = ((coeff >> 8) & 0xff) as u8;
+    let pl = ((coeff >> 16) & 0x3f) as u8;
+
+    let first_err = match check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, &limits.rec0) {
+        Ok((_u, _vco, out_1x_khz, out_num, out_den)) => {
+            if out_num > u128::from(cap_khz) * out_den {
+                return Err(GpcPlanError::ExceedsVbiosMax {
+                    out_1x_khz,
+                    max_khz: cap_khz,
+                });
+            }
+            return Ok(out_1x_khz);
+        }
+        Err(e) => e,
+    };
+    if let Some(rec1) = &limits.rec1 {
+        if let Ok((_u, _vco, out_1x_khz, out_num, out_den)) =
+            check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, rec1)
+        {
+            if out_num > u128::from(cap_khz) * out_den {
+                return Err(GpcPlanError::ExceedsVbiosMax {
+                    out_1x_khz,
+                    max_khz: cap_khz,
+                });
+            }
+            return Ok(out_1x_khz);
+        }
+    }
+    Err(first_err)
+}
+
+/// Selects the highest fractional Maxwell GPCPLL frequency not exceeding the requested
+/// clock or either VBIOS limit. Only the documented signed 8-bit SDM range (-16..=16)
+/// is considered; invalid references, coefficients, VCOs, and over-ceiling solutions fail closed.
+pub fn plan_gpc_pll_sdm(
+    ref_khz: u32,
+    requested_gpc_khz: u32,
+    limits: &GpcVbiosLimits,
+) -> Result<GpcPllPlan, GpcPlanError> {
+    let cap_khz = limits
+        .vpstate_boost_khz
+        .ok_or(GpcPlanError::MissingBoostLimit)?;
+    let min_ref_khz = u32::from(limits.ref_min_mhz).saturating_mul(1000);
+    let max_ref_khz = u32::from(limits.ref_max_mhz).saturating_mul(1000);
+    if min_ref_khz == 0
+        || max_ref_khz < min_ref_khz
+        || ref_khz < min_ref_khz
+        || ref_khz > max_ref_khz
+    {
+        return Err(GpcPlanError::RefOutOfRange {
+            ref_khz,
+            min_khz: min_ref_khz,
+            max_khz: max_ref_khz,
+        });
+    }
+    let clamped_from_khz = if requested_gpc_khz == 0 {
+        DEFAULT_SAFE_GPC_KHZ
+    } else {
+        requested_gpc_khz
+    };
+    let target_khz = clamped_from_khz.min(cap_khz);
+
+    let records = [(0u8, Some(&limits.rec0)), (1u8, limits.rec1.as_ref())];
+    let mut best: Option<(u128, u128, GpcPllPlan)> = None;
+    for (record_index, rec_opt) in records {
+        let Some(rec) = rec_opt else { continue };
+        for pl in rec.min_pl.max(1)..=rec.max_pl.min(0x3f) {
+            for m in rec.min_m.max(1)..=rec.max_m {
+                for n in rec.min_n.max(1)..=rec.max_n {
+                    for sdm_din in GPC_SDM_BYTE_MIN..=GPC_SDM_BYTE_MAX {
+                        let Ok((u_khz, vco_khz, out_1x_khz, out_num, out_den)) =
+                            check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, rec)
+                        else {
+                            continue;
+                        };
+                        if out_num > u128::from(target_khz) * out_den
+                            || out_num > u128::from(cap_khz) * out_den
+                        {
+                            continue;
+                        }
+
+                        let coeff = (u32::from(pl) << 16) | (u32::from(n) << 8) | u32::from(m);
+                        let plan = GpcPllPlan {
+                            coeff,
+                            m,
+                            n,
+                            pl,
+                            ref_khz,
+                            u_khz,
+                            vco_khz,
+                            out_1x_khz,
+                            clamped_from_khz,
+                            cap_khz,
+                            record_index,
+                            sdm_din: Some(sdm_din),
+                        };
+                        let better = best.as_ref().is_none_or(|(best_num, best_den, _)| {
+                            out_num * *best_den > *best_num * out_den
+                        });
+                        if better {
+                            best = Some((out_num, out_den, plan));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, _, plan)| plan)
+        .ok_or(GpcPlanError::NoValidSolution)
 }
 
 /// Reads `GPCPLL` VBIOS limits directly through BAR0 `PROM_BASE` (`0x30_0000`) 32-bit
@@ -2012,6 +2234,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 clamped_from_khz: 0,
                 cap_khz: limits.vpstate_boost_khz.unwrap_or(base_1x_khz),
                 record_index: 0,
+                sdm_din: None,
             }
         } else {
             let plan = plan_gpc_pll_coeff(live_ref_khz, requested_gpc_khz, limits).ok()?;
@@ -2043,6 +2266,45 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             }
             plan
         };
+        Some((limits, plan))
+    } else if let Gm200ClockMode::GpcPllSdm { requested_gpc_khz } = mode {
+        // The fractional path is a separate Tesla M40-only mode. It always requires the
+        // VBIOS voltage table, a live approved VID0 duty, and a VF floor at the selected rate.
+        let limits = vbios_limits?;
+        if pci_device != PCI_DEVICE_TESLA_M40
+            || !vid_ok
+            || (orig_gpc_pll & PLL_ACTIVE_MASK) != 0
+            || !matches!(ref_src, 3 | 0x1000_0003)
+            || ref_div != GPC_REF_DIV_405
+        {
+            return None;
+        }
+        let live_ref_khz = read_live_gpc_ref_khz(io)?;
+        let plan = plan_gpc_pll_sdm(live_ref_khz, requested_gpc_khz, limits).ok()?;
+        if validate_gpc_pll_sdm_coeff(live_ref_khz, plan.coeff, plan.sdm_din?, limits).is_err() {
+            return None;
+        }
+        let vp = limits.volt_pwm?;
+        let mut volt_fault = false;
+        let live_uv = vp.live_volt_uv(|off| match rd(io, off as u32) {
+            Some(v) => v,
+            None => {
+                volt_fault = true;
+                u32::MAX
+            }
+        });
+        let live_uv = live_uv.filter(|_| !volt_fault)?;
+        match read_prom_gpc_vf_min_volt_uv_checked(
+            |addr| rd(io, addr as u32).unwrap_or(u32::MAX),
+            plan.out_1x_khz,
+        ) {
+            VfMinLookup::MinVoltUv(vf_min_uv) => {
+                if !live_volt_meets_vf_min(live_uv, vf_min_uv) {
+                    return None;
+                }
+            }
+            VfMinLookup::Absent | VfMinLookup::MalformedOrFault => return None,
+        }
         Some((limits, plan))
     } else {
         None
@@ -2166,24 +2428,28 @@ pub fn boost_gm200_clocks_mode_napll_ov(
         });
     }
 
-    // 2. Lock GPCPLL in non-adaptive integer mode (modes 2 and 3 only).
+    // 2. Lock GPCPLL in integer mode (2/3) or static fractional SDM mode (4).
     let gpc_target_coeff = match (mode, gpc_plan) {
         (Gm200ClockMode::OneSrcOnly, _) => None,
-        (Gm200ClockMode::GpcPllNoMclk { .. }, Some((limits, plan))) => {
-            Some((plan.coeff, Some((limits, plan.ref_khz))))
-        }
-        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None)),
+        (
+            Gm200ClockMode::GpcPllNoMclk { .. } | Gm200ClockMode::GpcPllSdm { .. },
+            Some((limits, plan)),
+        ) => Some((plan.coeff, Some((limits, plan.ref_khz)), plan.sdm_din)),
+        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None, None)),
         _ => None,
     };
 
-    if let Some((target_coeff, vbios_check)) = gpc_target_coeff {
+    if let Some((target_coeff, vbios_check, target_sdm_din)) = gpc_target_coeff {
         if matches!(ref_src, 3 | 0x1000_0003)
             && ref_div == GPC_REF_DIV_405
             && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0
         {
             // Match `_nv019845rm`/`_nv019846rm` on the NAPLL path: keep `EN_SDM` (bit 29) enabled
             // and keep bit 26 intact while clearing `EN_DFS`/`field_0xb_bit9` prior to cal.
-            let target_dvfs1 = if napll_coeff.is_some() {
+            let target_dvfs1 = if napll_coeff.is_some() || target_sdm_din.is_some() {
+                // Both NAPLL/DFS and static SDM must preserve unrelated GM200 control bits
+                // (including bit 26/28) while clearing DFS calibration state and selecting
+                // the stock DFS coefficient fields. Static SDM leaves EN_DFS disabled.
                 (orig_gpc_dvfs1
                     & !(GPC_DVFS1_EN_DFS | GPC_DVFS1_FIELD_B_BIT9 | GPC_DVFS1_DFS_COEFF_MASK))
                     | GPC_DVFS1_EN_SDM
@@ -2192,14 +2458,22 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK
             };
             // Preserve `0x137000[31:2]` (specifically bit 5 `0x20` PLL detector on M40) on the
-            // NAPLL and `oc_n` paths, matching `_nv019845rm` (`andl $-4`) / `_nv019846rm` (`orl $1`).
-            let preserve_cfg = napll_coeff.is_some() || override_coeff.is_some();
+            // NAPLL, OC, and fractional-SDM paths.
+            let preserve_cfg =
+                napll_coeff.is_some() || override_coeff.is_some() || target_sdm_din.is_some();
             let gpc_pll_base = if preserve_cfg {
                 (orig_gpc_pll & !0x3) | PLL_IDLE
             } else {
                 PLL_IDLE
             };
-            let cfg2_ok = if napll_coeff.is_some() {
+            let cfg2_ok = if let Some(sdm_din) = target_sdm_din {
+                // CFG2 has a pending high byte and committed low byte. With GPCPLL inactive,
+                // seed both with the same signed SDM byte before enabling the PLL.
+                let sdm_byte = u32::from(sdm_din as u8);
+                let target_cfg2 = (orig_gpc_cfg2 & !0x0000_ffff) | (sdm_byte << 8) | sdm_byte;
+                napll_cfg2_touched = true;
+                wr_verify(io, GPC_CFG2, target_cfg2)
+            } else if napll_coeff.is_some() {
                 napll_cfg2_touched = true;
                 wr_verify(io, GPC_CFG2, GPC_CFG2_STOCK_P0)
             } else {
@@ -2209,26 +2483,30 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             // (that was GM10x `_nv019846rm` only), and `_nv019847rm` clears bit 28 on
             // `*_REF_SRC` (`0x137120/124/128/13c` via `_nv020443rm`), NOT `0x137014` (`GPC_DVFS1`,
             // which stays bit 28 = `1` in all 3 stock M40 snapshots). Load `target_coeff` directly.
-            let dvfs1_matches = |io: &mut _, want: u32, is_napll: bool| {
-                let mask = if is_napll {
-                    !GPC_DVFS1_DFS_CAL_DONE
-                } else {
-                    u32::MAX
-                };
-                rd(io, GPC_DVFS1).is_some_and(|v| (v & mask) == (want & mask))
+            let dvfs1_matches = |io: &mut _, want: u32| {
+                // DFS_CAL_DONE is hardware read-only on GM200 and is not part of the
+                // writable control image, whether SDM is used statically or with NAPLL/DFS.
+                rd(io, GPC_DVFS1).is_some_and(|v| {
+                    (v & !GPC_DVFS1_DFS_CAL_DONE) == (want & !GPC_DVFS1_DFS_CAL_DONE)
+                })
             };
             let pre_enable_ok = cfg2_ok
                 && wr(io, GPC_DVFS1, target_dvfs1)
-                && dvfs1_matches(io, target_dvfs1, napll_coeff.is_some())
+                && dvfs1_matches(io, target_dvfs1)
                 && wr_verify(io, GPC_COEFF, target_coeff)
                 && rd(io, GPC_REF_SRC) == Some(ref_src)
                 && rd(io, GPC_REF_DIV) == Some(ref_div)
-                && match (vbios_check, override_coeff) {
-                    (Some((limits, ref_khz)), None) => rd(io, GPC_COEFF).is_some_and(|c| {
+                && match (vbios_check, override_coeff, target_sdm_din) {
+                    (Some((limits, ref_khz)), None, Some(sdm_din)) => rd(io, GPC_COEFF)
+                        .is_some_and(|c| {
+                            c == target_coeff
+                                && validate_gpc_pll_sdm_coeff(ref_khz, c, sdm_din, limits).is_ok()
+                        }),
+                    (Some((limits, ref_khz)), None, None) => rd(io, GPC_COEFF).is_some_and(|c| {
                         c == target_coeff && validate_gpc_pll_coeff(ref_khz, c, limits).is_ok()
                     }),
-                    (Some(_), Some(_)) => rd(io, GPC_COEFF) == Some(target_coeff),
-                    (None, _) => true,
+                    (Some(_), Some(_), _) => rd(io, GPC_COEFF) == Some(target_coeff),
+                    (None, _, _) => true,
                 };
             let prog_ok = pre_enable_ok && wr(io, GPC_PLL, gpc_pll_base | PLL_ENABLE);
             let mut locked = false;
@@ -2282,13 +2560,17 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                 wr(io, GPC_PLL, gpc_pll_base | PLL_ENABLE | PLL_SYNC)
                     && rd(io, GPC_PLL).is_some_and(|v| (v & PLL_ACTIVE_MASK) == PLL_ACTIVE_MASK)
                     && rd(io, GPC_COEFF) == Some(target_coeff)
-                    && (napll_active || dvfs1_matches(io, target_dvfs1, napll_coeff.is_some()))
+                    && (napll_active || dvfs1_matches(io, target_dvfs1))
                     && rd(io, GPC_REF_SRC) == Some(ref_src)
                     && rd(io, GPC_REF_DIV) == Some(ref_div)
                     && rd(io, SEL_VCO) == Some(orig_sel_vco)
                     && rd(io, GPC_ALT_SRC) == Some(orig_gpc_alt_src)
-                    && match (vbios_check, override_coeff) {
-                        (Some((limits, ref_khz)), None) => {
+                    && match (vbios_check, override_coeff, target_sdm_din) {
+                        (Some((limits, ref_khz)), None, Some(sdm_din)) => {
+                            validate_gpc_pll_sdm_coeff(ref_khz, target_coeff, sdm_din, limits)
+                                .is_ok()
+                        }
+                        (Some((limits, ref_khz)), None, None) => {
                             validate_gpc_pll_coeff(ref_khz, target_coeff, limits).is_ok()
                         }
                         _ => true,

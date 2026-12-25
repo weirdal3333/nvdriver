@@ -5615,7 +5615,7 @@ impl Gm200M40RuntimeGovernors {
         // Without the hub path, auto starts from the stock/low GPC clock.
         let hub_state_managed = hub_configured && hub_state_ready;
         let core_enabled = core_auto_requested
-            && core_mode == 2
+            && matches!(core_mode, 2 | 4)
             && core_target != 0
             && (!hub_configured || hub_state_ready);
         let mem_target = M40MemclkTarget::from_mhz(unsafe { nv_rs_gm200_memclk_mhz() })
@@ -6170,7 +6170,8 @@ fn memclk_error_code(err: crate::gm200_pmu_script::MemclkRunError) -> u32 {
 #[inline(never)]
 fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
     // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
-    // mode 1 is divider-only; mode 2 uses VBIOS/voltage-checked GPCPLL.
+    // mode 1 is divider-only; mode 2 is integer VBIOS/voltage-checked GPCPLL;
+    // mode 4 is the M40-only fractional-SDM GPCPLL path with the same VBIOS/VF checks.
     // Mode 3 is the legacy direct REFMPLL/MCLK path and is never used on M40.
     let clock_mode_raw = unsafe { nv_rs_gm200_core_clock_mode() };
     let requested_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
@@ -6183,6 +6184,9 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
         Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly) => true,
         Some(
             nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk {
+                requested_gpc_khz,
+            }
+            | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm {
                 requested_gpc_khz,
             },
         ) => {
@@ -6205,7 +6209,10 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
 
     let vbios_limits = if matches!(
         clock_mode,
-        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. })
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
+                | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm { .. }
+        )
     ) {
         use nv_rs_core::gpu::registers::RegisterIo;
         let mut prom_fault = false;
@@ -6223,7 +6230,10 @@ fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
         None
     };
     let mode_has_required_limits = match clock_mode {
-        Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }) => {
+        Some(
+            nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllNoMclk { .. }
+                | nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::GpcPllSdm { .. }
+        ) => {
             vbios_limits.is_some()
         }
         Some(nv_rs_core::gpu::gm200_clock_boost::Gm200ClockMode::OneSrcOnly)
