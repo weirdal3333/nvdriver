@@ -4160,7 +4160,9 @@ impl LiveEngine {
                     // 32-bit pattern is valid payload, including values that resemble PRI
                     // fault sentinels. Check the selected window register after the chunk
                     // instead of interpreting the copied context bytes as register status.
-                    Ok(v) => slot.write(v),
+                    Ok(v) => {
+                        slot.write(v);
+                    }
                     Err(st) => {
                         res = Err(st);
                         break;
