@@ -69,6 +69,9 @@ static unsigned int gm200_core_clock_idle_ms = 2000;
 static bool gm200_memclk_auto;
 static unsigned int gm200_memclk_mhz;
 static unsigned int gm200_memclk_idle_ms = 2000;
+/* M40 P0 hub-clock startup is explicit opt-in and is restored after clean runtime retirement. */
+static unsigned int gm200_p0_hub;
+static unsigned int gm200_hub2;
 module_param(gm200_core_clock, uint, 0444);
 MODULE_PARM_DESC(gm200_core_clock,
                  "GM200 clock mode: 0=off (default), 1=OneSrc-only, 2=VBIOS/voltage-checked GPCPLL (requires gm200_gpc_khz on M40); 3=legacy direct MCLK (refused on M40)");
@@ -90,6 +93,12 @@ MODULE_PARM_DESC(gm200_memclk_mhz,
 module_param(gm200_memclk_idle_ms, uint, 0444);
 MODULE_PARM_DESC(gm200_memclk_idle_ms,
                  "Continuous idle time before Tesla M40 memory downshift (500..30000 ms; default 2000)");
+module_param(gm200_p0_hub, uint, 0444);
+MODULE_PARM_DESC(gm200_p0_hub,
+                 "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL: 0=off, 1=stock-like P0; restored after clean runtime retirement");
+module_param(gm200_hub2, uint, 0444);
+MODULE_PARM_DESC(gm200_hub2,
+                 "Opt-in Tesla M40 HUB2CLK: 0=off, 1=stock 580 P0 HUB2CLK; requires gm200_p0_hub and is restored after clean runtime retirement");
 
 unsigned int nv_rs_gm200_core_clock_mode(void)
 {
@@ -124,6 +133,16 @@ unsigned int nv_rs_gm200_memclk_mhz(void)
 unsigned int nv_rs_gm200_memclk_idle_ms(void)
 {
     return gm200_memclk_idle_ms;
+}
+
+unsigned int nv_rs_gm200_p0_hub(void)
+{
+    return gm200_p0_hub;
+}
+
+unsigned int nv_rs_gm200_hub2(void)
+{
+    return gm200_hub2;
 }
 
 static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
