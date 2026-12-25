@@ -1993,6 +1993,8 @@ const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// One-time GM200 fallback found the INA3221 on a PMGR port other than the VBIOS-selected port.
 const NOTE_LEGACY_INA3221_SCAN: u32 = 0x4c47_0025;
+/// One-time GM200 INA3221 scan summary, repeated once for each candidate address.
+const NOTE_LEGACY_INA3221_SCAN_DETAIL: u32 = 0x4c47_0026;
 const NOTE_LEGACY_ACR_UNLOAD_ROLLBACK: u32 = 0x4c47_00a3;
 const NOTE_LEGACY_NVDEC0: u32 = 0x4c47_0009;
 const NOTE_LEGACY_NVENC0: u32 = 0x4c47_000a;
@@ -5068,17 +5070,39 @@ fn ina3221_scan_port(preferred: u8, attempt: u8) -> Option<u8> {
     Some(port)
 }
 
+/// Returns the VBIOS-selected INA3221 address first, then each other strap address once.
+fn ina3221_scan_addr(preferred: u8, attempt: u8) -> Option<u8> {
+    const ADDR_FIRST: u8 = 0x40;
+    const ADDR_COUNT: u8 = 4;
+    if !(ADDR_FIRST..ADDR_FIRST + ADDR_COUNT).contains(&preferred) || attempt >= ADDR_COUNT {
+        return None;
+    }
+    if attempt == 0 {
+        return Some(preferred);
+    }
+    let mut addr = ADDR_FIRST + attempt - 1;
+    if addr >= preferred {
+        addr += 1;
+    }
+    Some(addr)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 enum LegacyIna3221Poll {
     /// A validated TI INA3221 was found. `port` is the bus that actually responded;
     /// `mw` is None only when its measured total is outside the accepted telemetry range.
-    Identified { port: u8, mw: Option<u32> },
+    Identified {
+        port: u8,
+        addr_7bit: u8,
+        mw: Option<u32>,
+    },
     /// Bus error, NACK, or unexpected Mfg/Die IDs, with a compact diagnostic reason and
     /// `NV_PMGR_I2C_OVERRIDE` readback byte after attempting bit-bang enable (`0x07`).
     Unavailable {
         code: u8,
         override_rb: u8,
         retryable: bool,
+        scan_notes: Option<[u32; 4]>,
     },
 }
 
@@ -5092,7 +5116,8 @@ fn poll_legacy_ina3221(
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
         ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
-        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
+        i2c_bitbang_read_reg16_be, INA3221_MFG_ID_TI, INA3221_REG_DIE_ID,
+        INA3221_REG_MFG_ID, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
         OVERRIDE_SIGNALS_ENABLE, PMGR_I2C_MAX_PORTS,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
@@ -5102,6 +5127,7 @@ fn poll_legacy_ina3221(
             code: 1,
             override_rb: 0,
             retryable: true,
+            scan_notes: None,
         };
     };
     let shunts = [
@@ -5117,33 +5143,110 @@ fn poll_legacy_ina3221(
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
 
-    // Some GM200 VBIOS images identify a valid INA3221 but their selected PMGR slot
-    // NACKs it. On the first open only, keep the VBIOS address/shunts and look for the
-    // same TI device on the other PMGR ports. Do not scan on Pascal/other chips, on
-    // later 5 Hz polls, or after any error other than a genuine address/data NACK.
+    // Some GM200 VBIOS images identify an INA3221 but select the wrong PMGR bus
+    // or address. On first open only, after a genuine NoAck, probe the four legal
+    // INA3221 strap addresses across all PMGR ports. Probe only the read-only MFG/DIE
+    // identity registers first; read power channels only after both IDs match.
+    // No scan occurs on other chips, later 5 Hz polls, or non-NoAck failures.
     if scan_other_ports_on_noack && matches!(&reading, Err(I2cError::NoAck)) {
-        for attempt in 1..(PMGR_I2C_MAX_PORTS as u8) {
-            let Some(port) = ina3221_scan_port(cfg.port, attempt) else {
+        let mut ack_ports = [0u16; 4];
+        let mut id_ports = [0u16; 4];
+        let mut error_ports = [0u16; 4];
+
+        for port_attempt in 0..(PMGR_I2C_MAX_PORTS as u8) {
+            let Some(port) = ina3221_scan_port(cfg.port, port_attempt) else {
                 continue;
             };
-            let Ok(candidate) = ina3221_read_board_power_fxp8_8(
-                &mut regs,
-                u32::from(port),
-                cfg.addr_7bit,
-                shunts,
-                |us| unsafe { nv_rs_os_busy_us(us) },
-            ) else {
-                continue;
-            };
-            if candidate.mfg_id == INA3221_MFG_ID_TI
-                && candidate.die_id == INA3221_DIE_ID_3221
-            {
-                let mw = (100..=450_000)
-                    .contains(&candidate.total_mw)
-                    .then_some(candidate.total_mw);
-                return LegacyIna3221Poll::Identified { port, mw };
+            for addr_attempt in 0..4u8 {
+                let Some(addr) = ina3221_scan_addr(cfg.addr_7bit, addr_attempt) else {
+                    continue;
+                };
+                if port == cfg.port && addr == cfg.addr_7bit {
+                    continue;
+                }
+
+                let addr_index = usize::from(addr - 0x40);
+                let port_bit = 1u16 << port;
+                let mfg = match i2c_bitbang_read_reg16_be(
+                    &mut regs,
+                    u32::from(port),
+                    addr,
+                    INA3221_REG_MFG_ID,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                ) {
+                    Ok(value) => value,
+                    Err(I2cError::NoAck) => continue,
+                    Err(_) => {
+                        error_ports[addr_index] |= port_bit;
+                        continue;
+                    }
+                };
+                ack_ports[addr_index] |= port_bit;
+                if mfg != INA3221_MFG_ID_TI {
+                    continue;
+                }
+
+                let die = match i2c_bitbang_read_reg16_be(
+                    &mut regs,
+                    u32::from(port),
+                    addr,
+                    INA3221_REG_DIE_ID,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        error_ports[addr_index] |= port_bit;
+                        continue;
+                    }
+                };
+                if die != INA3221_DIE_ID_3221 {
+                    continue;
+                }
+                id_ports[addr_index] |= port_bit;
+
+                let Ok(candidate) = ina3221_read_board_power_fxp8_8(
+                    &mut regs,
+                    u32::from(port),
+                    addr,
+                    shunts,
+                    |us| unsafe { nv_rs_os_busy_us(us) },
+                ) else {
+                    error_ports[addr_index] |= port_bit;
+                    continue;
+                };
+                if candidate.mfg_id == INA3221_MFG_ID_TI
+                    && candidate.die_id == INA3221_DIE_ID_3221
+                {
+                    let mw = (100..=450_000)
+                        .contains(&candidate.total_mw)
+                        .then_some(candidate.total_mw);
+                    return LegacyIna3221Poll::Identified {
+                        port,
+                        addr_7bit: addr,
+                        mw,
+                    };
+                }
             }
         }
+
+        // One compact note per possible strap address: bits 0..9 = ports that ACKed
+        // the MFG-ID read, 10..19 = ports with valid TI INA3221 IDs, 20..29 = ports
+        // with other transport errors, and 30..31 = address index (0x40..0x43).
+        let mut scan_notes = [0u32; 4];
+        let mut i = 0usize;
+        while i < 4 {
+            scan_notes[i] = (i as u32) << 30
+                | (u32::from(error_ports[i] & 0x03ff) << 20)
+                | (u32::from(id_ports[i] & 0x03ff) << 10)
+                | u32::from(ack_ports[i] & 0x03ff);
+            i += 1;
+        }
+        return LegacyIna3221Poll::Unavailable {
+            code: 4,
+            override_rb: 0,
+            retryable: true,
+            scan_notes: Some(scan_notes),
+        };
     }
 
     match reading {
@@ -5158,7 +5261,11 @@ fn poll_legacy_ina3221(
             let mw = (100..=450_000)
                 .contains(&reading.total_mw)
                 .then_some(reading.total_mw);
-            LegacyIna3221Poll::Identified { port: cfg.port, mw }
+            LegacyIna3221Poll::Identified {
+                port: cfg.port,
+                addr_7bit: cfg.addr_7bit,
+                mw,
+            }
         }
         Err(err) => {
             let (code, retryable) = match err {
@@ -5191,6 +5298,7 @@ fn poll_legacy_ina3221(
                 code,
                 override_rb,
                 retryable,
+                scan_notes: None,
             }
         }
     }
@@ -6989,17 +7097,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         true,
                         profile.id == ChipId::Gm200,
                     ) {
-                        LegacyIna3221Poll::Identified { port, mw } => {
-                            if port != configured_port {
-                                // original port, selected port, and INA3221 7-bit address
-                                let scan_note = (u32::from(configured_port) << 24)
-                                    | (u32::from(port) << 16)
-                                    | (u32::from(cfg.addr_7bit) << 8);
+                        LegacyIna3221Poll::Identified { port, addr_7bit, mw } => {
+                            if port != configured_port || addr_7bit != cfg.addr_7bit {
+                                // Original port/address followed by the responding port/address.
+                                let scan_note = (u32::from(configured_port) << 28)
+                                    | (u32::from(port) << 24)
+                                    | (u32::from(cfg.addr_7bit) << 16)
+                                    | (u32::from(addr_7bit) << 8);
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221_SCAN, scan_note);
                                 cfg.port = port;
+                                cfg.addr_7bit = addr_7bit;
                                 legacy_ina3221 = Some(cfg);
                             }
-                            let hdr = (u32::from(port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                            let hdr = (u32::from(port) << 24) | (u32::from(addr_7bit) << 16);
                             nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, hdr);
                             mw
                         }
@@ -7007,7 +7117,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             code,
                             override_rb,
                             retryable,
+                            scan_notes,
                         } => {
+                            if let Some(notes) = scan_notes {
+                                for note in notes {
+                                    nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221_SCAN_DETAIL, note);
+                                }
+                            }
                             let hdr = (u32::from(configured_port) << 24)
                                 | (u32::from(cfg.addr_7bit) << 16);
                             nv_rs_bringup_note(
@@ -7992,7 +8108,7 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_verify_alive(storage: *mut crate::gpu::Ker
 
 #[cfg(test)]
 mod pm_verify_tests {
-    use super::{ina3221_scan_port, verify_boot0_alive};
+    use super::{ina3221_scan_addr, ina3221_scan_port, verify_boot0_alive};
 
     #[test]
     fn bar1_diagnostic_requires_bar2_setup_and_confirmed_runtime_retirement() {
@@ -8033,6 +8149,26 @@ mod pm_verify_tests {
         assert_eq!(verify_boot0_alive(GV100_BOOT0, u32::MAX), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0), Err(-19));
         assert_eq!(verify_boot0_alive(GV100_BOOT0, 0x1680_00a1), Err(-19));
+    }
+
+    #[test]
+    fn gm200_ina3221_address_scan_prefers_vbios_address_and_visits_all_straps_once() {
+        for preferred in 0x40u8..=0x43 {
+            let mut seen = [false; 4];
+            for attempt in 0u8..4 {
+                let addr = ina3221_scan_addr(preferred, attempt).expect("valid scan slot");
+                assert!((0x40..=0x43).contains(&addr));
+                let index = usize::from(addr - 0x40);
+                assert!(!seen[index], "duplicate INA3221 address {addr:#x}");
+                seen[index] = true;
+                if attempt == 0 {
+                    assert_eq!(addr, preferred);
+                }
+            }
+            assert!(seen.into_iter().all(|visited| visited));
+            assert_eq!(ina3221_scan_addr(preferred, 4), None);
+        }
+        assert_eq!(ina3221_scan_addr(0x44, 0), None);
     }
 
     #[test]
