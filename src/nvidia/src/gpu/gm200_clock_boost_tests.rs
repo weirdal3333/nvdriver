@@ -1843,7 +1843,10 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
     );
     assert!(!sdm_saved.napll_active);
     assert!(sdm_saved.napll_cfg2_touched);
-    assert_eq!(restore_gm200_clocks(&mut sdm, &mut sdm_saved, |_| {}), Ok(()));
+    assert_eq!(
+        restore_gm200_clocks(&mut sdm, &mut sdm_saved, |_| {}),
+        Ok(())
+    );
     let mut sdm_expected = sdm_snap.clone();
     // DFS_CAL_DONE (bit 31) is hardware read-only and may clear when EN_DFS is disabled.
     sdm_expected.insert(
