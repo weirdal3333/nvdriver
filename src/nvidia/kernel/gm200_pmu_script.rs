@@ -476,7 +476,7 @@ fn run_encoded_script(
                 nv_rs_bringup_note(pci, 0x4c47_02e4, u32::from(reply.stopped_at));
                 nv_rs_bringup_note(pci, 0x4c47_02e5, mclk);
             }
-            if !memclk_reply_status_ok(is_up, reply.status, &mut |reg| {
+            if !memclk_reply_status_ok(is_up, reply.status, target, mclk, &mut |reg| {
                 guard
                     .read(reg)
                     .ok()
@@ -1292,15 +1292,17 @@ pub(crate) fn probe_m40_ina3221_via_pmu_seq(
     Ok(())
 }
 
-/// Verifies a `0x3f` `UP_STEPS` poll status strictly matches the expected M40 Trigger 2
-/// (`0xa40e_0000`) residual: PLLs locked, mode-2 DRAMPLL active, `0x10f200` post-UP,
-/// `GATE(0,0)` released, and all 6 FBPA partitions reading exactly `0x0a`.
+/// Verifies the M40 UP Trigger-2 completion residuals that can be reported by the
+/// PMU (`0x3f` for the six Trigger-2 polls, or `0x0fff` when all twelve training
+/// polls are reported). A residual is accepted only when the final hardware state
+/// proves PLL lock, mode-2 DRAMPLL, post-UP FBPA config, released GATE, and all six
+/// FBPA partitions at the trained `0x0a` state.
 #[inline(never)]
-pub(crate) fn is_verified_m40_trigger2_0x3f(
+pub(crate) fn is_verified_m40_trigger2_residual(
     status: u32,
     read_reg: &mut impl FnMut(u32) -> Option<u32>,
 ) -> bool {
-    if status != 0x3f {
+    if !matches!(status, 0x3f | 0x0fff) {
         return false;
     }
     let ok_pll_lock = read_reg(0x13_7390).is_some_and(|v| {
@@ -1326,15 +1328,27 @@ pub(crate) fn is_verified_m40_trigger2_0x3f(
     .all(|&r| read_reg(r) == Some(0x0a))
 }
 
-/// A nonzero completion mask is accepted only for the narrowly verified M40
-/// UP Trigger-2 residual. Other statuses (and every nonzero DOWN status) fail.
+/// An UP transition must read back the requested memory clock within 5 MHz.
+/// Nonzero PMU completion masks are accepted only for verified M40 training
+/// residuals; all nonzero DOWN statuses continue to fail closed.
 #[inline]
 fn memclk_reply_status_ok(
     is_up: bool,
     status: u32,
+    target: M40MemclkTarget,
+    mclk_khz: u32,
     read_reg: &mut impl FnMut(u32) -> Option<u32>,
 ) -> bool {
-    status == 0 || (is_up && is_verified_m40_trigger2_0x3f(status, read_reg))
+    if is_up {
+        let expected_khz = target.mhz().saturating_mul(1_000);
+        if target == M40MemclkTarget::Off
+            || mclk_khz == 0
+            || mclk_khz.abs_diff(expected_khz) > 5_000
+        {
+            return false;
+        }
+    }
+    status == 0 || (is_up && is_verified_m40_trigger2_residual(status, read_reg))
 }
 
 #[cfg(test)]
@@ -1373,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn memory_clock_reply_accepts_only_verified_up_trigger2_residual() {
+    fn memory_clock_reply_accepts_only_verified_m40_up_residuals_and_target_readback() {
         let valid = |r: u32| -> Option<u32> {
             Some(match r {
                 0x13_7390 => 0x0002_0002,
@@ -1386,17 +1400,21 @@ mod tests {
                 _ => 0,
             })
         };
-        assert!(memclk_reply_status_ok(true, 0, &mut |_| None));
-        assert!(memclk_reply_status_ok(true, 0x3f, &mut |r| valid(r)));
-        assert!(!memclk_reply_status_ok(false, 0x3f, &mut |r| valid(r)));
-        assert!(!memclk_reply_status_ok(true, 0x01, &mut |r| valid(r)));
-        assert!(!memclk_reply_status_ok(true, 0x3f, &mut |r| {
+        let target = M40MemclkTarget::Stock3004;
+        let measured = 3_004_679;
+        assert!(memclk_reply_status_ok(true, 0, target, measured, &mut |_| None));
+        assert!(memclk_reply_status_ok(true, 0x3f, target, measured, &mut |r| valid(r)));
+        assert!(memclk_reply_status_ok(true, 0x0fff, target, measured, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(false, 0x3f, target, measured, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(true, 0x01, target, measured, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(true, 0x0fff, target, 3_100_000, &mut |r| valid(r)));
+        assert!(!memclk_reply_status_ok(true, 0x3f, target, measured, &mut |r| {
             if r == 0x11_5974 { Some(0x0b) } else { valid(r) }
         }));
     }
 
     #[test]
-    fn trigger2_0x3f_scoping_rejects_unrelated_timeouts_and_faults() {
+    fn trigger2_residual_scoping_rejects_unrelated_timeouts_and_faults() {
         let valid = |r: u32| -> Option<u32> {
             Some(match r {
                 0x13_7390 => 0x0002_0002,
@@ -1409,10 +1427,11 @@ mod tests {
                 _ => 0,
             })
         };
-        assert!(is_verified_m40_trigger2_0x3f(0x3f, &mut |r| valid(r)));
-        // Non-0x3f masks (e.g., Trigger 1 or PLL timeout) must be rejected.
+        assert!(is_verified_m40_trigger2_residual(0x3f, &mut |r| valid(r)));
+        assert!(is_verified_m40_trigger2_residual(0x0fff, &mut |r| valid(r)));
+        // Other masks (including partial Trigger 1/2 or PLL timeouts) are rejected.
         for bad_st in [0x00, 0x01, 0x7f, 0x103f, 0x3000, 0x3fff] {
-            assert!(!is_verified_m40_trigger2_0x3f(bad_st, &mut |r| valid(r)));
+            assert!(!is_verified_m40_trigger2_residual(bad_st, &mut |r| valid(r)));
         }
         // Any missing/faulted/wrong register must be rejected.
         for (override_reg, bad_val) in [
@@ -1427,13 +1446,15 @@ mod tests {
             (0x11_3974, Some(0x00)),
             (0x11_5974, None),
         ] {
-            assert!(!is_verified_m40_trigger2_0x3f(0x3f, &mut |r| {
-                if r == override_reg {
-                    bad_val
-                } else {
-                    valid(r)
-                }
-            }));
+            for status in [0x3f, 0x0fff] {
+                assert!(!is_verified_m40_trigger2_residual(status, &mut |r| {
+                    if r == override_reg {
+                        bad_val
+                    } else {
+                        valid(r)
+                    }
+                }));
+            }
         }
     }
 
