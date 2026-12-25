@@ -5233,20 +5233,11 @@ fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
 #[inline(never)]
 fn restore_gm200_m40_hub_state_locked(g: &mut LockedGpuRegisters) -> Option<i32> {
     let mut restore_err = None;
+    let mut hub2_restored = true;
 
-    if let Some(mut saved) = g.retained_gm200_hub_plls() {
-        if nv_rs_core::gpu::gm200_clock_boost::restore_m40_hub_plls(
-            g,
-            &mut saved,
-            &mut |us| unsafe { nv_rs_os_busy_us(us) },
-        ) {
-            g.clear_retained_gm200_hub_plls();
-        } else {
-            g.retain_gm200_hub_plls(saved);
-            restore_err = Some(-5);
-        }
-    }
-
+    // HUB2CLK is configured after the XBAR/LTC/SYS PLLs. Restore it first;
+    // if its exact original state cannot be confirmed, keep the supplying PLLs
+    // alive and retain both snapshots for a later retry.
     if let Some((orig_180, orig_270)) = g.retained_gm200_hub2() {
         let mut ok = g.write(0x13_7270, orig_270).is_ok();
         if orig_180 != 0x2000_0003 {
@@ -5258,7 +5249,23 @@ fn restore_gm200_m40_hub_state_locked(g: &mut LockedGpuRegisters) -> Option<i32>
         if ok {
             g.clear_retained_gm200_hub2();
         } else {
-            restore_err = restore_err.or(Some(-5));
+            hub2_restored = false;
+            restore_err = Some(-5);
+        }
+    }
+
+    if hub2_restored {
+        if let Some(mut saved) = g.retained_gm200_hub_plls() {
+            if nv_rs_core::gpu::gm200_clock_boost::restore_m40_hub_plls(
+                g,
+                &mut saved,
+                &mut |us| unsafe { nv_rs_os_busy_us(us) },
+            ) {
+                g.clear_retained_gm200_hub_plls();
+            } else {
+                g.retain_gm200_hub_plls(saved);
+                restore_err = Some(-5);
+            }
         }
     }
 
