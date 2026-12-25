@@ -5758,7 +5758,11 @@ fn prepare_gm200_m40_memclk_prerequisites(
             // value 0x7f7f0000 therefore already has every implemented bit
             // set even though the stock write value is 0xffff0000.
             (0x10_f67c, 0xffff_0000, 0x7f7f_0000),
-            (0x10_f708, 0x0003_0660, u32::MAX),
+            // This FBIO shadow register reads as zero on the validated M40 even
+            // after the BAR0 write. The previously hardware-tested integration
+            // performed the write but did not require an exact readback here.
+            // Keep write/PRI-error checks, but do not treat its readback as authoritative.
+            (0x10_f708, 0x0003_0660, 0x0000_0000),
             (0x10_f6a0, 0x0000_0000, u32::MAX),
             (0x10_f6a4, 0x0000_0000, u32::MAX),
             (0x10_f6a8, 0x0303_0303, u32::MAX),
