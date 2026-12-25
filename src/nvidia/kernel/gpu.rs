@@ -124,6 +124,9 @@ pub struct KernelGpu {
     // Retained GM200 pre-boost clock snapshot bound to this live GPU owner so worker
     // restarts can retry incomplete restores without risking cross-device replay.
     retained_gm200_clocks: Cell<Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200Clocks>>,
+    // M40 hub PLL/HUB2CLK snapshots stay with the PCI owner until exact restoration succeeds.
+    retained_gm200_hub_plls: Cell<Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200HubPlls>>,
+    retained_gm200_hub2: Cell<Option<(u32, u32)>>,
 }
 
 /// Exact `nv_pm_action_t` values from 580.178.04 `rm_power_management` (`0x6ee4bd0`)
@@ -1321,6 +1324,59 @@ impl LockedGpuRegisters {
             }
         }
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retained_gm200_hub_plls(
+        &self,
+    ) -> Option<nv_rs_core::gpu::gm200_clock_boost::SavedGm200HubPlls> {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub_plls
+                .get()
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retain_gm200_hub_plls(
+        &mut self,
+        saved: nv_rs_core::gpu::gm200_clock_boost::SavedGm200HubPlls,
+    ) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub_plls
+                .set(Some(saved));
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn clear_retained_gm200_hub_plls(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub_plls
+                .set(None);
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retained_gm200_hub2(&self) -> Option<(u32, u32)> {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub2
+                .get()
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn retain_gm200_hub2(&mut self, original: (u32, u32)) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub2
+                .set(Some(original));
+        }
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn clear_retained_gm200_hub2(&mut self) {
+        unsafe {
+            (*self.registers.gpu.raw.as_ptr())
+                .retained_gm200_hub2
+                .set(None);
+        }
+    }
     pub(crate) fn retained_gv100_pmu_volt(&self) -> Option<PendingPmuVoltRestore> {
         unsafe {
             (*self.registers.gpu.raw.as_ptr())
@@ -1569,6 +1625,8 @@ impl KernelGpu {
                 retained_gv100_pmu_volt: Cell::new(None),
                 retained_gv100_idle_pcie_gen: Cell::new(None),
                 retained_gm200_clocks: Cell::new(None),
+                retained_gm200_hub_plls: Cell::new(None),
+                retained_gm200_hub2: Cell::new(None),
             })
         }
     }
@@ -1603,6 +1661,13 @@ impl KernelGpu {
                 // Never free the only copy of an unrestored stock coefficient if retention failed.
                 return Err(-5);
             }
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.retained_gm200_hub_plls.get().is_some()
+            || self.retained_gm200_hub2.get().is_some()
+        {
+            // Never discard the only exact pre-enable state for M40 hub clocks.
+            return Err(-5);
         }
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(pending_gm200) = self.retained_gm200_clocks.get() {
@@ -1756,6 +1821,14 @@ impl KernelGpu {
             ptr::write(
                 ptr::addr_of_mut!((*storage).retained_gm200_clocks),
                 self.retained_gm200_clocks,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gm200_hub_plls),
+                self.retained_gm200_hub_plls,
+            );
+            ptr::write(
+                ptr::addr_of_mut!((*storage).retained_gm200_hub2),
+                self.retained_gm200_hub2,
             );
         }
     }
