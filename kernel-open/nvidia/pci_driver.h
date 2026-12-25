@@ -14,4 +14,6 @@ unsigned int nv_rs_gm200_core_clock_idle_ms(void);
 bool nv_rs_gm200_memclk_auto(void);
 unsigned int nv_rs_gm200_memclk_mhz(void);
 unsigned int nv_rs_gm200_memclk_idle_ms(void);
+unsigned int nv_rs_gm200_p0_hub(void);
+unsigned int nv_rs_gm200_hub2(void);
 #endif
