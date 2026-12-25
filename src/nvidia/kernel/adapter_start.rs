@@ -5226,12 +5226,88 @@ fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
     }
 }
 
+/// Restore VID0 only after the GPC and hub clock dependencies have returned to
+/// their saved boot state. The original duty stays in KernelGpu until exact
+/// readback confirms the hardware latch has completed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_m40_vid0_locked(
+    pci: *mut core::ffi::c_void,
+    g: &mut LockedGpuRegisters,
+) -> Option<i32> {
+    const VID0_DUTY: u32 = 0x02_0344;
+
+    let Some(original) = g.retained_gm200_vid0_duty() else {
+        return None;
+    };
+    if g.gm200_hub_state_uncertain()
+        || g.retained_gm200_hub2().is_some()
+        || g.retained_gm200_hub_plls().is_some()
+        || g.retained_gm200_clocks().is_some_and(|saved| saved.needs_restore())
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c4, original | 0x8000_0000) };
+        return Some(-5);
+    }
+
+    let Ok(current) = g.read(VID0_DUTY) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c4, original | 0x8000_0000) };
+        return Some(-5);
+    };
+    if current == u32::MAX
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(current)
+        || (current & 0x8000_0000) != 0
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c4, original | 0x8000_0000) };
+        return Some(-5);
+    }
+
+    if (current & 0xfff) != (original & 0xfff) {
+        if g.write(
+            VID0_DUTY,
+            (current & 0xffff_f000) | (original & 0xfff) | 0x8000_0000,
+        )
+        .is_err()
+        {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04c4, original | 0x8000_0000) };
+            return Some(-5);
+        }
+    }
+
+    let mut readback = u32::MAX;
+    for _ in 0..500 {
+        readback = g.read(VID0_DUTY).unwrap_or(u32::MAX);
+        if readback == u32::MAX || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) {
+            break;
+        }
+        if (readback & 0x8000_0000) == 0 {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04c3, readback) };
+    if readback == u32::MAX
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback)
+        || (readback & 0x8000_0000) != 0
+        || (readback & 0xfff) != (original & 0xfff)
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c4, original | 0x8000_0000) };
+        return Some(-5);
+    }
+
+    unsafe { nv_rs_os_busy_us(1_000) };
+    g.clear_retained_gm200_vid0_duty();
+    None
+}
+
 /// Restore exact boot values retained by an earlier M40 hub-clock startup. These
 /// snapshots live in KernelGpu, not on the runtime thread's stack, so a failed
 /// register write can never silently discard the only rollback copy.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn restore_gm200_m40_hub_state_locked(g: &mut LockedGpuRegisters) -> Option<i32> {
+fn restore_gm200_m40_hub_state_locked(
+    pci: *mut core::ffi::c_void,
+    g: &mut LockedGpuRegisters,
+) -> Option<i32> {
     let mut restore_err = None;
     let mut hub2_restored = true;
 
@@ -5269,7 +5345,124 @@ fn restore_gm200_m40_hub_state_locked(g: &mut LockedGpuRegisters) -> Option<i32>
         }
     }
 
+    if hub2_restored
+        && g.retained_gm200_hub2().is_none()
+        && g.retained_gm200_hub_plls().is_none()
+        && restore_gm200_m40_vid0_locked(pci, g).is_some()
+    {
+        restore_err = Some(-5);
+    }
+
     restore_err
+}
+
+/// Prepare the stock M40 P0 voltage required by the opt-in hub PLL path. This
+/// is deliberately stock-only (VID0 duty 0x50); no overvoltage selector is
+/// exposed. The original duty is retained before the strobe write so teardown
+/// can always retry restoration.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn prepare_gm200_m40_hub_state(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> Result<bool, i32> {
+    const VID0_PERIOD: u32 = 0x02_0340;
+    const VID0_DUTY: u32 = 0x02_0344;
+    const P0_PERIOD: u32 = 0x6c;
+    const P0_DUTY: u32 = 0x50;
+
+    let hub_mode = unsafe { nv_rs_gm200_p0_hub() };
+    let hub2_mode = unsafe { nv_rs_gm200_hub2() };
+
+    // The GPC clock snapshot must be restored before the hub clocks and voltage.
+    if !restore_pending_gm200_clocks(lease) {
+        return Err(-5);
+    }
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        return Err(-5);
+    };
+    if restore_gm200_m40_hub_state_locked(pci, &mut g).is_some() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, 0xdead_0003) };
+        return Err(-5);
+    }
+
+    if hub_mode == 0 && hub2_mode == 0 {
+        return Ok(false);
+    }
+    if pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+        || !matches!(hub_mode, 1 | 5 | 11)
+        || hub2_mode > 1
+    {
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                0x4c47_04c0,
+                0xdead_0001 | (hub_mode << 8) | hub2_mode,
+            )
+        };
+        return Err(-22);
+    }
+    if g.gm200_hub_state_uncertain() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, 0xdead_0004) };
+        return Err(-5);
+    }
+
+    let period_raw = g.read(VID0_PERIOD).unwrap_or(u32::MAX);
+    let duty_raw = g.read(VID0_DUTY).unwrap_or(u32::MAX);
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_04c0, period_raw);
+        nv_rs_bringup_note(pci, 0x4c47_04c1, duty_raw);
+    }
+    if period_raw == u32::MAX
+        || duty_raw == u32::MAX
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(period_raw)
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(duty_raw)
+        || (period_raw & 0xfff) != P0_PERIOD
+        || (duty_raw & 0x8000_0000) != 0
+    {
+        return Err(-22);
+    }
+    let original_duty = duty_raw & 0xfff;
+    if !(0x20..=P0_DUTY).contains(&original_duty) {
+        return Err(-22);
+    }
+
+    // Persist before writing: PCI may report an error even when the device
+    // accepted the strobe, so every outcome keeps an exact rollback value.
+    g.retain_gm200_vid0_duty(original_duty);
+    if original_duty != P0_DUTY
+        && g.write(
+            VID0_DUTY,
+            (duty_raw & 0xffff_f000) | P0_DUTY | 0x8000_0000,
+        )
+        .is_err()
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c2, 0xdead_0001) };
+        return Err(-5);
+    }
+
+    let mut readback = duty_raw;
+    for _ in 0..500 {
+        readback = g.read(VID0_DUTY).unwrap_or(u32::MAX);
+        if readback == u32::MAX
+            || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback)
+            || (readback & 0x8000_0000) == 0
+        {
+            break;
+        }
+        unsafe { nv_rs_os_busy_us(10) };
+    }
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04c2, readback) };
+    if readback == u32::MAX
+        || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback)
+        || (readback & 0x8000_0000) != 0
+        || (readback & 0xfff) != P0_DUTY
+    {
+        return Err(-110);
+    }
+    unsafe { nv_rs_os_busy_us(2_000) };
+    Ok(true)
 }
 
 /// Opt-in M40-only P0 XBAR/LTC/SYS and HUB2 clock startup. The low-level PLL
@@ -5291,13 +5484,6 @@ fn enable_gm200_m40_hub_state(
         return Some(-5);
     };
 
-    // Always service a previous restore obligation first, even when an operator
-    // has since set both opt-in parameters back to zero.
-    if restore_gm200_m40_hub_state_locked(&mut g).is_some() {
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0003) };
-        return Some(-5);
-    }
-
     if hub_mode == 0 && hub2_mode == 0 {
         return None;
     }
@@ -5318,6 +5504,9 @@ fn enable_gm200_m40_hub_state(
     ) {
         Ok(saved) => g.retain_gm200_hub_plls(saved),
         Err(code) => {
+            if (code & 0x8000_0000) != 0 {
+                g.mark_gm200_hub_state_uncertain();
+            }
             unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0x8000_0000 | code) };
             return Some(-5);
         }
@@ -5392,8 +5581,9 @@ fn enable_gm200_m40_hub_state(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn restore_gm200_m40_hub_state(lease: &GpuLease) -> Option<i32> {
+    let pci = lease.pci_token();
     match unsafe { lease.lock_register_io() } {
-        Ok(mut g) => restore_gm200_m40_hub_state_locked(&mut g),
+        Ok(mut g) => restore_gm200_m40_hub_state_locked(pci, &mut g),
         Err(err) => Some(err),
     }
 }
@@ -5410,13 +5600,17 @@ struct Gm200M40RuntimeGovernors {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl Gm200M40RuntimeGovernors {
-    fn from_module_params(gpu_id: u32) -> Self {
+    fn from_module_params(gpu_id: u32, force_static_core: bool) -> Self {
         use nv_rs_core::gpu::m40_memclk_up::M40MemclkTarget;
         let core_mode = unsafe { nv_rs_gm200_core_clock_mode() };
         let core_target = unsafe { nv_rs_gm200_gpc_khz() };
+        // Forced stock P0 VID0 for the M40 hub PLLs is a temporary static-P0
+        // validation mode. Do not let the core governor return to P8 voltage
+        // while those P0 hub PLLs are still selected.
         let core_enabled = unsafe { nv_rs_gm200_core_clock_auto() }
             && core_mode == 2
-            && core_target != 0;
+            && core_target != 0
+            && !force_static_core;
         let mem_target = M40MemclkTarget::from_mhz(unsafe { nv_rs_gm200_memclk_mhz() })
             .filter(|target| *target != M40MemclkTarget::Off);
         let mem_enabled = unsafe { nv_rs_gm200_memclk_auto() } && mem_target.is_some();
@@ -6369,11 +6563,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 return Err(act_err);
             }
+            let mut gm200_m40_p0_hub_ready = true;
+            let mut gm200_m40_p0_vid_active = false;
+            if profile.id == ChipId::Gm200
+                && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+            {
+                match prepare_gm200_m40_hub_state(pci, lease, pci_device) {
+                    Ok(active) => gm200_m40_p0_vid_active = active,
+                    Err(error) => {
+                        gm200_m40_p0_hub_ready = false;
+                        unsafe { nv_rs_bringup_note(pci, 0x4c47_04c0, error as u32) };
+                    }
+                }
+            }
             let mut gm200_m40_governors: Option<Gm200M40RuntimeGovernors> = None;
             if profile.id == ChipId::Gm200 {
                 if pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40 {
                     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-                    let governors = Gm200M40RuntimeGovernors::from_module_params(gpu_id);
+                    let governors = Gm200M40RuntimeGovernors::from_module_params(
+                        gpu_id,
+                        gm200_m40_p0_vid_active,
+                    );
                     if governors.any_enabled() {
                         let core_auto = governors.core.is_enabled();
                         if restore_pending_gm200_clocks(lease) {
@@ -6400,7 +6610,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             #[cfg(not(nv_rs_edu_guest))]
-            if profile.id == ChipId::Gm200
+            if gm200_m40_p0_hub_ready
+                && profile.id == ChipId::Gm200
                 && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
             {
                 if let Some(err) = enable_gm200_m40_hub_state(pci, lease, pci_device) {
