@@ -5278,52 +5278,58 @@ fn enable_gm200_m40_hub_state(
 ) -> Option<i32> {
     let hub_mode = unsafe { nv_rs_gm200_p0_hub() };
     let hub2_mode = unsafe { nv_rs_gm200_hub2() };
-    if hub_mode == 0 && hub2_mode == 0 {
-        return None;
-    }
-    if pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
-        || !(1..=13).contains(&hub_mode)
-        || hub2_mode > 1
-        || (hub2_mode != 0 && hub_mode == 0)
-    {
-        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0001 | (hub_mode << 8) | hub2_mode) };
-        return Some(-22);
-    }
 
     let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0002) };
         return Some(-5);
     };
 
+    // Always service a previous restore obligation first, even when an operator
+    // has since set both opt-in parameters back to zero.
     if restore_gm200_m40_hub_state_locked(&mut g).is_some() {
         unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0003) };
         return Some(-5);
     }
 
-    if g.retained_gm200_hub_plls().is_none() {
-        match nv_rs_core::gpu::gm200_clock_boost::enable_m40_hub_plls_mode(
-            &mut g,
-            pci_device,
-            hub_mode,
-            &mut |us| unsafe { nv_rs_os_busy_us(us) },
-            &mut |code, value| unsafe { nv_rs_bringup_note(pci, code, value) },
-        ) {
-            Ok(saved) => g.retain_gm200_hub_plls(saved),
-            Err(code) => {
-                unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0x8000_0000 | code) };
-                return Some(-5);
-            }
+    if hub_mode == 0 && hub2_mode == 0 {
+        return None;
+    }
+    if pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+        || !(1..=13).contains(&hub_mode)
+        || hub2_mode > 1
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0001 | (hub_mode << 8) | hub2_mode) };
+        return Some(-22);
+    }
+
+    match nv_rs_core::gpu::gm200_clock_boost::enable_m40_hub_plls_mode(
+        &mut g,
+        pci_device,
+        hub_mode,
+        &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut |code, value| unsafe { nv_rs_bringup_note(pci, code, value) },
+    ) {
+        Ok(saved) => g.retain_gm200_hub_plls(saved),
+        Err(code) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0x8000_0000 | code) };
+            return Some(-5);
         }
     }
 
-    if hub2_mode == 1 && g.retained_gm200_hub2().is_none() {
+    if hub2_mode == 1 {
         let Some(orig_180) = g
             .read(0x13_7180)
             .ok()
             .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
         else {
-            let _ = restore_gm200_m40_hub_state_locked(&mut g);
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e1, 0xdead_0001) };
+            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_04e1,
+                    0xdead_0001 | (u32::from(restore_failed) << 8),
+                )
+            };
             return Some(-5);
         };
         let Some(orig_270) = g
@@ -5331,8 +5337,14 @@ fn enable_gm200_m40_hub_state(
             .ok()
             .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
         else {
-            let _ = restore_gm200_m40_hub_state_locked(&mut g);
-            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e1, 0xdead_0002) };
+            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_04e1,
+                    0xdead_0002 | (u32::from(restore_failed) << 8),
+                )
+            };
             return Some(-5);
         };
 
