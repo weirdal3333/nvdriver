@@ -5893,6 +5893,16 @@ fn gm200_m40_governor_tick(
         }
     }
 
+    // VID0 must remain at stock P0 while the PMU-managed MCLK is still high.
+    // This also covers a failed memory downshift: mem_active is retained, so
+    // the core governor cannot later lower voltage on its own.
+    if core_action == M40CoreclkAction::Down
+        && governors.hub_state_managed
+        && governors.mem_active.is_some()
+    {
+        core_action = M40CoreclkAction::None;
+    }
+
     // Recheck activity after a possibly long PMU downshift before lowering
     // the core voltage. A new submission or invalid engine sample cancels it.
     if mem_action == M40MemclkAction::Down
