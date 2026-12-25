@@ -1111,8 +1111,27 @@ if systemctl is-active --quiet nvidia-persistenced 2>/dev/null; then
 fi
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 sudo systemctl stop nvidia-persistenced 2>/dev/null || true
+# The bind-mount service owns the standard /dev/nvidia* aliases. Stop it first so
+# its ExecStop performs the matching --unbind operation before the core module is removed.
+if command -v systemctl >/dev/null 2>&1 &&
+   systemctl is-active --quiet nvdriver-devnodes.service 2>/dev/null; then
+  echo "== stop nvdriver-devnodes.service and unbind device aliases =="
+  if ! sudo systemctl stop nvdriver-devnodes.service; then
+    echo "ABORT: nvdriver-devnodes.service could not unbind its device aliases; refusing to unload nvidia_rs." >&2
+    sudo systemctl status nvdriver-devnodes.service --no-pager -l >&2 || true
+    exit 1
+  fi
+fi
+# Catch stale aliases left by an earlier/manual bind even when the systemd unit
+# was inactive. Do not suppress umount errors: continuing would leave a module ref.
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
-  if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
+  if mountpoint -q "$f" 2>/dev/null; then
+    if ! sudo umount "$f"; then
+      echo "ABORT: could not unmount NVIDIA device alias $f; refusing to unload nvidia_rs." >&2
+      sudo findmnt --mountpoint "$f" >&2 || true
+      exit 1
+    fi
+  fi
 done
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
   for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
@@ -1535,7 +1554,14 @@ if [ "$BIND_DEV_NODES" = "1" ]; then
       echo "      Rerun with AUTOLOAD=1 to take over at boot, or with BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 on a host that keeps stock nvidia for another GPU." >&2
     fi
   else
-    sudo bash tools/bind_dev_nodes.sh --bind
+    # Re-activate the oneshot unit so its ExecStop owns a clean unbind on the next
+    # reinstall/shutdown. Starting a disabled unit for this boot does not enable it.
+    if command -v systemctl >/dev/null 2>&1 &&
+       [ -f /etc/systemd/system/nvdriver-devnodes.service ]; then
+      sudo systemctl start nvdriver-devnodes.service
+    else
+      sudo bash tools/bind_dev_nodes.sh --bind
+    fi
   fi
 fi
 
