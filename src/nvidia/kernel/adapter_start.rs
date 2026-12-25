@@ -6606,7 +6606,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 None
             };
             #[cfg(nv_rs_edu_guest)]
-            let hub_restore_err: Option<i32> = None;
+            let mut hub_restore_err: Option<i32> = None;
             // Unlock GM200 WPR1 on teardown via ACR unload ONLY once runtime engine retirement is
             // confirmed; resetting PMU while runlists/channels remain unretired is unsafe.
             let mut unload_err: Option<i32> = None;
