@@ -2432,14 +2432,17 @@ pub fn boost_gm200_clocks_mode_napll_ov(
     // 2. Lock GPCPLL in non-adaptive integer mode (modes 2 and 3 only).
     let gpc_target_coeff = match (mode, gpc_plan) {
         (Gm200ClockMode::OneSrcOnly, _) => None,
-        (Gm200ClockMode::GpcPllNoMclk { .. }, Some((limits, plan))) => {
-            Some((plan.coeff, Some((limits, plan.ref_khz))))
+        (
+            Gm200ClockMode::GpcPllNoMclk { .. } | Gm200ClockMode::GpcPllSdm { .. },
+            Some((limits, plan)),
+        ) => Some((plan.coeff, Some((limits, plan.ref_khz)), plan.sdm_din)),
+        (Gm200ClockMode::LegacyFullWithMclk, _) => {
+            Some((GPC_COEFF_1012_MHZ, None, None))
         }
-        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None)),
         _ => None,
     };
 
-    if let Some((target_coeff, vbios_check)) = gpc_target_coeff {
+    if let Some((target_coeff, vbios_check, target_sdm_din)) = gpc_target_coeff {
         if matches!(ref_src, 3 | 0x1000_0003)
             && ref_div == GPC_REF_DIV_405
             && (orig_gpc_pll & PLL_ACTIVE_MASK) == 0
@@ -2452,17 +2455,32 @@ pub fn boost_gm200_clocks_mode_napll_ov(
                     | GPC_DVFS1_EN_SDM
                     | GPC_DVFS1_DFS_COEFF_STOCK
             } else {
-                orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK
+                let base = orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK;
+                if target_sdm_din.is_some() {
+                    base | GPC_DVFS1_EN_SDM
+                } else {
+                    base
+                }
             };
             // Preserve `0x137000[31:2]` (specifically bit 5 `0x20` PLL detector on M40) on the
-            // NAPLL and `oc_n` paths, matching `_nv019845rm` (`andl $-4`) / `_nv019846rm` (`orl $1`).
-            let preserve_cfg = napll_coeff.is_some() || override_coeff.is_some();
+            // NAPLL, OC, and fractional-SDM paths.
+            let preserve_cfg =
+                napll_coeff.is_some() || override_coeff.is_some() || target_sdm_din.is_some();
             let gpc_pll_base = if preserve_cfg {
                 (orig_gpc_pll & !0x3) | PLL_IDLE
             } else {
                 PLL_IDLE
             };
-            let cfg2_ok = if napll_coeff.is_some() {
+            let cfg2_ok = if let Some(sdm_din) = target_sdm_din {
+                // CFG2 has a pending high byte and committed low byte. With GPCPLL inactive,
+                // seed both with the same signed SDM byte before enabling the PLL.
+                let sdm_byte = u32::from(sdm_din as u8);
+                let target_cfg2 = (orig_gpc_cfg2 & !0x0000_ffff)
+                    | (sdm_byte << 8)
+                    | sdm_byte;
+                napll_cfg2_touched = true;
+                wr_verify(io, GPC_CFG2, target_cfg2)
+            } else if napll_coeff.is_some() {
                 napll_cfg2_touched = true;
                 wr_verify(io, GPC_CFG2, GPC_CFG2_STOCK_P0)
             } else {
@@ -2472,26 +2490,32 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             // (that was GM10x `_nv019846rm` only), and `_nv019847rm` clears bit 28 on
             // `*_REF_SRC` (`0x137120/124/128/13c` via `_nv020443rm`), NOT `0x137014` (`GPC_DVFS1`,
             // which stays bit 28 = `1` in all 3 stock M40 snapshots). Load `target_coeff` directly.
-            let dvfs1_matches = |io: &mut _, want: u32, is_napll: bool| {
-                let mask = if is_napll {
-                    !GPC_DVFS1_DFS_CAL_DONE
-                } else {
-                    u32::MAX
-                };
-                rd(io, GPC_DVFS1).is_some_and(|v| (v & mask) == (want & mask))
+            let dvfs1_matches = |io: &mut _, want: u32| {
+                // DFS_CAL_DONE is hardware read-only on GM200 and is not part of the
+                // writable control image, whether SDM is used statically or with NAPLL/DFS.
+                rd(io, GPC_DVFS1).is_some_and(|v| {
+                    (v & !GPC_DVFS1_DFS_CAL_DONE) == (want & !GPC_DVFS1_DFS_CAL_DONE)
+                })
             };
             let pre_enable_ok = cfg2_ok
                 && wr(io, GPC_DVFS1, target_dvfs1)
-                && dvfs1_matches(io, target_dvfs1, napll_coeff.is_some())
+                && dvfs1_matches(io, target_dvfs1)
                 && wr_verify(io, GPC_COEFF, target_coeff)
                 && rd(io, GPC_REF_SRC) == Some(ref_src)
                 && rd(io, GPC_REF_DIV) == Some(ref_div)
                 && match (vbios_check, override_coeff) {
-                    (Some((limits, ref_khz)), None) => rd(io, GPC_COEFF).is_some_and(|c| {
+                    (Some((limits, ref_khz)), None, Some(sdm_din)) => {
+                        rd(io, GPC_COEFF).is_some_and(|c| {
+                            c == target_coeff
+                                && validate_gpc_pll_sdm_coeff(ref_khz, c, sdm_din, limits)
+                                    .is_ok()
+                        })
+                    }
+                    (Some((limits, ref_khz)), None, None) => rd(io, GPC_COEFF).is_some_and(|c| {
                         c == target_coeff && validate_gpc_pll_coeff(ref_khz, c, limits).is_ok()
                     }),
-                    (Some(_), Some(_)) => rd(io, GPC_COEFF) == Some(target_coeff),
-                    (None, _) => true,
+                    (Some(_), Some(_), _) => rd(io, GPC_COEFF) == Some(target_coeff),
+                    (None, _, _) => true,
                 };
             let prog_ok = pre_enable_ok && wr(io, GPC_PLL, gpc_pll_base | PLL_ENABLE);
             let mut locked = false;
