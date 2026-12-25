@@ -1,6 +1,44 @@
 //! Guest-only actual Linux DMA + Rust MMU construction test. No GPU root install.
 #![no_std]
 #![allow(dead_code)]
+
+/*
+ * The EDU guest links a deliberately reduced kernel surface: no live RM engine
+ * or GM200 PMU implementation is included. These type-compatible stubs satisfy
+ * the shared adapter/RM-node source while keeping both hardware paths absent.
+ */
+#[cfg(nv_rs_edu_guest)]
+mod gm200_pmu_script {
+    pub(crate) struct StoreGuard;
+
+    impl StoreGuard {
+        pub(crate) const fn empty() -> Self {
+            Self
+        }
+
+        pub(crate) fn save_layout_with_surface(
+            &mut self,
+            _layout: nv_rs_core::gpu::pmu_init::Layout,
+            _dmem_bytes: u32,
+            _pmu_surface: u64,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+
+        pub(crate) fn mark_stopped(&mut self) {}
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+mod rmapi_engine {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum UvmVasFreeOutcome {
+        Freed,
+        NotApplicable,
+        Deferred,
+        EnqueueFailed,
+    }
+}
 #[path = "../../src/nvidia/kernel/acr_bringup.rs"]
 mod acr_bringup;
 #[path = "../../src/nvidia/kernel/adapter_start.rs"]
@@ -1035,6 +1073,12 @@ pub extern "C" fn nv_rs_ga10x_set_power_source(
     let _ = (gpu_id, on_battery, out_aux_state, out_has_aux);
     -19
 }
+
+/// Guest no-op for the GA10x NVPCF notification hook. The EDU guest has no GA10x
+/// RM notification path; this mirrors the empty `nv_rs_edu_guest` implementation in
+/// `src/nvidia/kernel/lib.rs` while satisfying the ACPI adapter's optional callback.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {}
 
 /// Guest stub of the GA10x ACPI D-notifier aux power-state hook (0x2080_2092); same `-19`
 /// answer as `nv_rs_ga10x_set_power_source`.

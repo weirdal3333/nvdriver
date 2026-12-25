@@ -25500,6 +25500,11 @@ mod pr10_tests {
             let f = node.gpus.facts_mut(id0).unwrap();
             f.pci_device_id = 0x1dba_10de;
             f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            // This fixture represents a complete attach snapshot, not just the display fuse.
+            f.gr_fs = Some(GrFloorsweeping {
+                gpc_mask: 0b11,
+                tpc_masks: [0b111, 0b11, 0, 0, 0, 0, 0, 0],
+            });
             f.video = Some(crate::rmapi::memory::VideoRegion {
                 base: 0,
                 last: 0x0fff_ffff,
@@ -25518,6 +25523,10 @@ mod pr10_tests {
         {
             let f = node.gpus.facts_mut(id1).unwrap();
             f.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+            f.gr_fs = Some(GrFloorsweeping {
+                gpc_mask: 0b11,
+                tpc_masks: [0b111, 0b11, 0, 0, 0, 0, 0, 0],
+            });
             assert!(!f.uses_gsp_rm());
             assert!(!f.allows_display_rm_objects());
         }
@@ -25738,8 +25747,8 @@ mod pr10_tests {
         );
 
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
-        // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
-        // cached without rereading.
+        // a PRI fault word (minor 4). Minors 0 and 1 have complete attach snapshots, including
+        // `gr_fs`, so the valid unfused and fused-off display-fuse results stay cached.
         assert!(!node.gpu_needs_attach_registers(0));
         assert!(!node.gpu_needs_attach_registers(1));
         assert!(node.gpu_needs_attach_registers(2));

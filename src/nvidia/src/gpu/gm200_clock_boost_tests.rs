@@ -1324,6 +1324,7 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     struct MockHubRegs {
         regs: std::collections::BTreeMap<u32, u32>,
         fail_ltc_lock: bool,
+        fail_restore: bool,
         writes: usize,
     }
     impl MockHubRegs {
@@ -1355,6 +1356,7 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
             Self {
                 regs,
                 fail_ltc_lock: false,
+                fail_restore: false,
                 writes: 0,
             }
         }
@@ -1365,6 +1367,9 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.writes += 1;
+            if self.fail_restore && offset == SEL_VCO && value == 1 {
+                return Err(NvStatus(0x22));
+            }
             let mut v = value;
             if matches!(offset, XBAR_PLL | LTC_PLL | SYS_PLL) && (value & PLL_ENABLE) != 0 {
                 if !(offset == LTC_PLL && self.fail_ltc_lock) {
@@ -1396,6 +1401,25 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     assert_eq!(io.regs.get(&SYS_ALT_SRC), Some(&0x4000_0103));
     assert!(restore_m40_hub_plls(&mut io, &mut saved, &mut |_| {}));
     assert_eq!(io.regs, snap);
+
+    // 2a. The core governor restores SPPLL0 to 405 MHz before hub teardown.
+    // Hub teardown must restore only its SPPLL1 field and must not replay the
+    // hub snapshot's earlier 540 MHz SPPLL0 divider over the core baseline.
+    let mut shared_div = MockHubRegs::new(0x50);
+    let mut shared_saved = enable_m40_hub_plls(
+        &mut shared_div,
+        PCI_DEVICE_TESLA_M40,
+        |_| {},
+        &mut |_, _| {},
+    )
+    .expect("hub PLLs must enable with shared SYS divider");
+    shared_div.regs.insert(SYS_ALT_DIV, 0x8710_0002);
+    assert!(restore_m40_hub_plls(
+        &mut shared_div,
+        &mut shared_saved,
+        &mut |_| {}
+    ));
+    assert_eq!(shared_div.regs.get(&SYS_ALT_DIV), Some(&0x8710_0002));
 
     // 2b. Explicit mode checks: hub1=979.84 MHz, hub5=864.0 MHz, hub11=980.53 MHz (stock 580).
     for (mode, expected_ltc) in [(1, 0x0001_4b1f), (5, 0x0001_200f), (11, 0x0001_2e13)] {
@@ -1429,6 +1453,22 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
         Err(0x8041)
     );
     assert_eq!(fail.regs, fail_snap);
+
+    // 4. If reverse rollback itself cannot restore a mux, propagate an explicit
+    //    uncertain-state marker so the kernel owner retains VID0 instead of
+    //    dropping voltage while a hub PLL might still be selected.
+    let mut rollback_fail = MockHubRegs::new(0x50);
+    rollback_fail.fail_ltc_lock = true;
+    rollback_fail.fail_restore = true;
+    assert_eq!(
+        enable_m40_hub_plls(
+            &mut rollback_fail,
+            PCI_DEVICE_TESLA_M40,
+            |_| {},
+            &mut |_, _| {}
+        ),
+        Err(0x8000_8041)
+    );
 }
 
 #[test]

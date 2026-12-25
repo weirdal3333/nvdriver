@@ -2469,6 +2469,11 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
+#[inline]
+fn pramin_window_readback_matches(readback: u32, expected: u32) -> bool {
+    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) && readback == expected
+}
+
 #[inline(never)]
 fn pramin_select_window_checked_pci(pci: *mut c_void, win: u32) -> Result<(), NvStatus> {
     if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(win) {
@@ -2476,7 +2481,7 @@ fn pramin_select_window_checked_pci(pci: *mut c_void, win: u32) -> Result<(), Nv
     }
     pci_write32_checked(pci, PRAMIN_WIN_REG, win)?;
     let readback = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
-    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) || readback != win {
+    if !pramin_window_readback_matches(readback, win) {
         return Err(status::INVALID_STATE);
     }
     Ok(())
@@ -4151,12 +4156,12 @@ impl LiveEngine {
                     cur_win = win;
                 }
                 match self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff)) {
-                    Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
+                    // PRAMIN_BASE is a window onto raw VRAM, not a status register: every
+                    // 32-bit pattern is valid payload, including values that resemble PRI
+                    // fault sentinels. Check the selected window register after the chunk
+                    // instead of interpreting the copied context bytes as register status.
+                    Ok(v) => {
                         slot.write(v);
-                    }
-                    Ok(_) => {
-                        res = Err(status::INVALID_STATE);
-                        break;
                     }
                     Err(st) => {
                         res = Err(st);
@@ -4166,6 +4171,17 @@ impl LiveEngine {
             }
             if res.is_err() {
                 break;
+            }
+            match self.pci_read32_checked(PRAMIN_WIN_REG) {
+                Ok(readback) if pramin_window_readback_matches(readback, cur_win) => {}
+                Ok(_) => {
+                    res = Err(status::INVALID_STATE);
+                    break;
+                }
+                Err(st) => {
+                    res = Err(st);
+                    break;
+                }
             }
             cur_win = u32::MAX;
             for (i, slot) in buf.iter().take(chunk).enumerate() {
@@ -6285,6 +6301,27 @@ impl LiveEngine {
                     break;
                 }
             };
+            // Validate the physical address before allocating or publishing a page table.
+            // Invalid inputs must not consume a 128 KiB small-page table just to be rejected.
+            let phys = match phys_fn(p) {
+                Ok(a) => a,
+                Err(st) => {
+                    err_st = st;
+                    break;
+                }
+            };
+            let fits = if is_video {
+                nv_rs_core::uvm::mmu_v1::phys_fits(
+                    nv_rs_core::uvm::mmu_v1::Aperture::Video,
+                    phys,
+                )
+            } else {
+                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
+            };
+            if (phys & 0xfff) != 0 || !fits {
+                err_st = status::INVALID_ARGUMENT;
+                break;
+            }
             let pde_addr = pdb + u64::from(walk.pde_index) * 8;
             let raw_pde = match self.uvm_read_pde_checked(pde_addr) {
                 Ok(v) => v,
@@ -6370,25 +6407,6 @@ impl LiveEngine {
                 }
                 pt
             };
-            let phys = match phys_fn(p) {
-                Ok(a) => a,
-                Err(st) => {
-                    err_st = st;
-                    break;
-                }
-            };
-            let fits = if is_video {
-                nv_rs_core::uvm::mmu_v1::phys_fits(
-                    nv_rs_core::uvm::mmu_v1::Aperture::Video,
-                    phys,
-                )
-            } else {
-                nv_rs_core::uvm::mmu_v1::sys_non_coherent_phys_fits(phys)
-            };
-            if (phys & 0xfff) != 0 || !fits {
-                err_st = status::INVALID_ARGUMENT;
-                break;
-            }
             let pte_addr = pt_small + u64::from(walk.small_pte_index) * 8;
             let prev = match self.uvm_read_pde_checked(pte_addr) {
                 Ok(v) => v,
@@ -11329,7 +11347,9 @@ impl LiveEngine {
             self.pramin_zero_checked(wr_buf, 0x2_0000).map_err(|_| -5)?;
             self.pramin_zero_checked(rd_buf, 0x2_0000).map_err(|_| -5)?;
             let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
+            let old_gpc_ctrl = self.read_pri_register(0x41_88b0).ok_or(-5)?;
             let new_ctrl = (old_ctrl & !0x0006_0000) | 0x0004_0000;
+            let new_gpc_ctrl = mirror_gpcs_mmu_debug_size(old_gpc_ctrl, new_ctrl);
             let wr_val = ((wr_buf >> 12) as u32) << 4;
             let rd_val = ((rd_buf >> 12) as u32) << 4;
             self.pci_write32_checked(0x10_0cc4, new_ctrl)
@@ -11338,7 +11358,7 @@ impl LiveEngine {
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x10_0ccc, rd_val)
                 .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, new_ctrl)
+            self.pci_write32_checked(0x41_88b0, new_gpc_ctrl)
                 .map_err(|_| -5)?;
             self.pci_write32_checked(0x41_88b4, wr_val)
                 .map_err(|_| -5)?;
@@ -13085,11 +13105,23 @@ impl LiveEngine {
             && !self.has_quarantined_video_ctx_blocks()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
         let pbdma_clean = self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
-        let bar1_clean = match self.restore_pascal_userd_bar1() {
-            Ok(()) => true,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
-                false
+        // A Maxwell USERD binding with keep_bar1_block shares the EVO BAR1
+        // identity mapping. Do not restore USERD/unregister EVO while FIFO channels,
+        // runlists, or GR are still active: EVO may otherwise unbind the shared BAR1
+        // block underneath a channel whose retirement is not yet confirmed. Retain the
+        // binding and PCI lease for retry_retirement(), which re-enters here after quiesce.
+        let shared_userd_bar1 = self
+            .pascal_userd_bar1
+            .is_some_and(|binding| binding.keep_bar1_block);
+        let bar1_clean = if shared_userd_bar1 && !quiesced {
+            false
+        } else {
+            match self.restore_pascal_userd_bar1() {
+                Ok(()) => true,
+                Err(error) => {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                    false
+                }
             }
         };
         // Keep the Maxwell sysmem flush page (`NV_PFB_NISO_FLUSH_SYSMEM_ADDR` `0x100c10`)
@@ -21516,11 +21548,62 @@ pub(crate) const fn default_space_vram_pte(
     nv_rs_core::mmu::v2_map::encode_v2_pte(phys, 0, pte_kind, read_only, volatile)
 }
 
+/// Mirrors only the MMU debug buffer-size field from FB into GPCS, preserving GPCS-local bits.
+#[inline]
+fn mirror_gpcs_mmu_debug_size(gpcs_ctrl: u32, fb_ctrl: u32) -> u32 {
+    (gpcs_ctrl & !0x0006_0000) | (fb_ctrl & 0x0006_0000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use core::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn pramin_window_readback_rejects_fault_words_and_mismatched_windows() {
+        let expected = 0x0000_1234;
+        assert!(pramin_window_readback_matches(expected, expected));
+        assert!(!pramin_window_readback_matches(expected + 1, expected));
+        assert!(!pramin_window_readback_matches(u32::MAX, expected));
+        assert!(!pramin_window_readback_matches(0xbadf_1234, expected));
+    }
+
+    #[test]
+    fn pramin_copy_preserves_fault_pattern_words_as_vram_payload() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+
+        let src = 0x1_0000;
+        let dst = 0x2_0000;
+        let saved_window = 0x77;
+        let words = [
+            0xbad0_1234,
+            0xbadf_ffff,
+            u32::MAX,
+            0x1234_5678,
+            0xbad0_0000,
+            u32::MAX - 1,
+        ];
+        mock.with(|m| {
+            m.win = saved_window;
+            for (i, word) in words.into_iter().enumerate() {
+                m.vram.insert(src + i as u64 * 4, word);
+            }
+        });
+
+        assert_eq!(
+            eng.pramin_copy_checked(dst, src, (words.len() * 4) as u64),
+            Ok(())
+        );
+        mock.with(|m| {
+            for (i, word) in words.into_iter().enumerate() {
+                assert_eq!(m.vram.get(&(dst + i as u64 * 4)), Some(&word));
+            }
+            assert_eq!(m.win, saved_window, "PRAMIN selector must be restored");
+        });
+    }
 
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
@@ -22149,6 +22232,9 @@ mod tests {
         }
 
         fn install_for(token: *mut c_void) -> Self {
+            // Each MockPraminGuard represents a fresh fake PCI device. Do not carry
+            // the prior test's fail-closed PRAMIN latch across reused test tokens.
+            crate::gpu::pramin_set_dirty(token, false);
             let mut mock = MockPramin::new();
             mock.forward_pci_command = token != (0x1000 as *mut c_void);
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = Some(mock));
@@ -22169,6 +22255,7 @@ mod tests {
         fn drop(&mut self) {
             ACTIVE_MOCK_PCI.with(|c| c.set(core::ptr::null_mut()));
             MOCK_PRAMIN.with(|m| *m.borrow_mut() = None);
+            crate::gpu::pramin_set_dirty(self.0, false);
         }
     }
 
@@ -24755,6 +24842,18 @@ mod tests {
             m.fail_pramin_win_read_armed = false;
             m.fail_tlb_flush = true;
         });
+        // The failed rollback restore above must leave PRAMIN latched dirty. Recover the
+        // original aperture with a checked write/readback before the next page-table read;
+        // clearing mock fault injection alone must not bypass the production fail-closed latch.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            0,
+            |(), window| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, window).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
         eng.retry_unresolved_pt_detaches_for_pdb(pde3);
         assert!(eng.free_pt_4k.is_empty());
         assert_eq!(eng.unresolved_pt_detaches.len(), 1);
@@ -27023,6 +27122,19 @@ mod tests {
         assert_eq!(mock.with(|m| m.read64(next_pte)), 0);
         assert_eq!(eng.failed_pte_restores.len(), 1);
         assert_eq!(eng.failed_pte_restores.as_slice()[0].va, va + 0x1000);
+
+        // The injected PRAMIN restore fault must latch the aperture dirty. Recover
+        // it only by explicitly writing and verifying the original window (zero in
+        // this fresh mock) before attempting another page-table transaction.
+        assert!(crate::gpu::pramin_is_dirty(mock.pci()));
+        assert!(crate::gpu::pramin_recover_window(
+            mock.pci(),
+            &mut (),
+            0,
+            |(), window| pci_write32_checked(mock.pci(), PRAMIN_WIN_REG, window).is_ok(),
+            |()| pci_read32_checked(mock.pci(), PRAMIN_WIN_REG).ok(),
+        ));
+        assert!(!crate::gpu::pramin_is_dirty(mock.pci()));
 
         assert_eq!(
             eng.unmap_space_checked(0, pdb, 0, va, 0x1000, false),
@@ -33703,4 +33815,18 @@ mod tests {
         assert!(eng.free_vaspace_page_dir(0, pdb_new));
         eng.clear_and_free();
     }
+
+    #[test]
+    fn maxwell_gpcs_mmu_debug_ctrl_preserves_unrelated_bits() {
+        const SIZE_MASK: u32 = 0x0006_0000;
+        let prior_gpcs = 0x4000_5678 | 0x0002_0000;
+        let framebuffer = 0x8000_1234 | 0x0004_0000;
+
+        let actual = mirror_gpcs_mmu_debug_size(prior_gpcs, framebuffer);
+
+        assert_eq!(actual & !SIZE_MASK, prior_gpcs & !SIZE_MASK);
+        assert_eq!(actual & SIZE_MASK, framebuffer & SIZE_MASK);
+        assert_ne!(actual, framebuffer);
+    }
+
 }

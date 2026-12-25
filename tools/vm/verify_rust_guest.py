@@ -94,10 +94,12 @@ def main(argv=None):
             checks["no_bare_indirect_branch_under_retpoline"] = not re.search(
                 mnemonic + r"(?:callq?|jmpq?)\s+\*", assembly
             )
+    largest_functions = sorted(usage.items(), key=lambda item: (-item[1], item[0]))[:8]
     d = {
         "passed": all(checks.values()),
         "checks": checks,
         "largest_conservative_function_stack_bytes": maximum,
+        "largest_conservative_functions": largest_functions,
         "fixed_frame_bytes": frames,
         "conservative_frame_bytes": usage,
         "compiler": {
@@ -113,6 +115,8 @@ def main(argv=None):
     (R / "reports").mkdir(exist_ok=True)
     (R / "reports/vm-rust-object-validation.json").write_text(json.dumps(d, indent=2) + "\n")
     print("Guest Rust object validation:", checks, "maxframe=", maximum)
+    if not checks["bounded_fixed_function_stack"]:
+        print("Largest guest Rust function frames:", largest_functions)
     return 0 if d["passed"] else 1
 
 

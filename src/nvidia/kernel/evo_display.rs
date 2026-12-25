@@ -702,7 +702,7 @@ pub(crate) fn map_maxwell_bar1_userd(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
-        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+        let Some(pramin) = crate::gpu::pramin_try_lock(pci) else {
             return Err(None);
         };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
@@ -747,6 +747,10 @@ pub(crate) fn map_maxwell_bar1_userd(
             |(), win| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_ok(),
             |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
         );
+        // PRAMIN serialization covers only page-table writes and window restoration.
+        // Drop it before FB flush / MMU invalidation so unrelated instance-memory users
+        // cannot be blocked behind a hardware completion poll.
+        drop(pramin);
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
         }
@@ -763,6 +767,24 @@ pub(crate) fn map_maxwell_bar1_userd(
         if !flushed {
             return Err(Some(va_base));
         }
+
+        // The Maxwell PRI MMU invalidate FIFO must have room before submitting the
+        // PDB + BAR1 invalidation sequence. Match the established M40 path: bounded
+        // polling, and fail closed if no FIFO slot becomes available.
+        let mut space_ok = false;
+        for _ in 0..10_000 {
+            if (rd32_valid(pci, REG_PFB_PRI_MMU_CTRL).map_err(|_| Some(va_base))?
+                & 0x00ff_0000)
+                != 0
+            {
+                space_ok = true;
+                break;
+            }
+        }
+        if !space_ok {
+            return Err(Some(va_base));
+        }
+
         wr32_checked(
             pci,
             REG_PFB_PRI_MMU_INVALIDATE_PDB,
@@ -1513,6 +1535,95 @@ pub(crate) unsafe fn configure_pre_gsp_display(
         } else {
             publish_slot_bar1(slot);
         }
+    }
+}
+
+/// Establishes the Maxwell2 BAR1 identity window needed by PFIFO USERD when the
+/// display fuse prevents `configure_pre_gsp_display` from creating an EVO runtime slot.
+/// This owns only the BAR1 binding: it does not initialize PDISP or publish display heads.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`, and `pci` is a live mapped PCI device token for `gpu_id`.
+#[inline(never)]
+pub(crate) unsafe fn configure_headless_maxwell_bar1(
+    gpu_id: u32,
+    pci: *mut c_void,
+    vram_bytes: u64,
+    bar1_size: u64,
+) -> Result<(), i32> {
+    if pci.is_null() {
+        return Err(-19);
+    }
+    unsafe {
+        let slot = if let Some(slot) = slot_for_gpu_mut(gpu_id) {
+            if slot.rt.bar1_bound {
+                return if slot.pci == pci && slot.bar1_identity_bytes != 0 {
+                    Ok(())
+                } else {
+                    Err(-16)
+                };
+            }
+            // configure_pre_gsp_display can leave an owner-only tombstone after a clean
+            // BAR1 setup failure. Reclaim it only when no PCI lease, EVO runtime, channel,
+            // or uncertain teardown remains.
+            if !slot.pci.is_null()
+                || slot.rt.active
+                || slot.rt.has_any_channel()
+                || slot.quiesce_pending
+            {
+                return Err(-16);
+            }
+            slot
+        } else {
+            let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
+                return Err(-12);
+            };
+            if slot.in_use() {
+                return Err(-16);
+            }
+            slot
+        };
+        if !nv_rs_pci_get(pci) {
+            return Err(-19);
+        }
+        slot.pci = pci;
+        slot.topo.reset();
+        slot.rt.reset();
+        slot.owner_gpu_id = Some(gpu_id);
+        slot.bar1_attempted = false;
+        slot.bar1_identity_bytes = 0;
+        slot.bar1_big_page_shift = 17;
+        slot.quiesce_pending = false;
+        publish_slot_bar1(slot);
+
+        setup_maxwell_bar1(
+            pci,
+            &mut slot.rt,
+            &mut slot.bar1_attempted,
+            &mut slot.bar1_identity_bytes,
+            &mut slot.bar1_big_page_shift,
+            vram_bytes,
+            bar1_size,
+            true,
+        );
+        if slot.rt.bar1_bound && slot.bar1_identity_bytes != 0 {
+            publish_slot_bar1(slot);
+            return Ok(());
+        }
+
+        // Never advertise an unbound BAR1 window. If bind/invalidate may still be
+        // active, retain the PCI lease and owner so unregister can retry the unbind.
+        slot.bar1_identity_bytes = 0;
+        publish_slot_bar1(slot);
+        if slot.rt.bar1_bound {
+            return Err(-5);
+        }
+
+        // A clean setup failure owns no hardware BAR1 binding; retain only the
+        // attempted/zero publication so clients cannot mistake raw BAR1 for a map.
+        slot.pci = ptr::null_mut();
+        nv_rs_pci_put(pci);
+        Err(-95)
     }
 }
 
