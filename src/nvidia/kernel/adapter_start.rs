@@ -39,6 +39,8 @@ unsafe extern "C" {
     fn nv_rs_gm200_memclk_auto() -> bool;
     fn nv_rs_gm200_memclk_mhz() -> u32;
     fn nv_rs_gm200_memclk_idle_ms() -> u32;
+    fn nv_rs_gm200_p0_hub() -> u32;
+    fn nv_rs_gm200_hub2() -> u32;
     fn nv_rs_pascal_cold_post_unverified() -> bool;
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
@@ -5224,6 +5226,159 @@ fn restore_gm200_runtime_clocks(lease: &GpuLease) -> Option<i32> {
     }
 }
 
+/// Restore exact boot values retained by an earlier M40 hub-clock startup. These
+/// snapshots live in KernelGpu, not on the runtime thread's stack, so a failed
+/// register write can never silently discard the only rollback copy.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_m40_hub_state_locked(g: &mut LockedGpuRegisters) -> Option<i32> {
+    let mut restore_err = None;
+
+    if let Some(mut saved) = g.retained_gm200_hub_plls() {
+        if nv_rs_core::gpu::gm200_clock_boost::restore_m40_hub_plls(
+            g,
+            &mut saved,
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            g.clear_retained_gm200_hub_plls();
+        } else {
+            g.retain_gm200_hub_plls(saved);
+            restore_err = Some(-5);
+        }
+    }
+
+    if let Some((orig_180, orig_270)) = g.retained_gm200_hub2() {
+        let mut ok = g.write(0x13_7270, orig_270).is_ok();
+        if orig_180 != 0x2000_0003 {
+            ok &= g.write(0x13_7180, orig_180).is_ok();
+        }
+        let post_180 = g.read(0x13_7180).unwrap_or(u32::MAX);
+        let post_270 = g.read(0x13_7270).unwrap_or(u32::MAX);
+        ok &= post_180 == orig_180 && post_270 == orig_270;
+        if ok {
+            g.clear_retained_gm200_hub2();
+        } else {
+            restore_err = restore_err.or(Some(-5));
+        }
+    }
+
+    restore_err
+}
+
+/// Opt-in M40-only P0 XBAR/LTC/SYS and HUB2 clock startup. The low-level PLL
+/// routine validates VID0/SPPLL prerequisites, checks locks and readbacks, and
+/// rolls back a partial PLL transition. HUB2 originals are retained before any
+/// write and are cleared only after exact readback on teardown.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn enable_gm200_m40_hub_state(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> Option<i32> {
+    let hub_mode = unsafe { nv_rs_gm200_p0_hub() };
+    let hub2_mode = unsafe { nv_rs_gm200_hub2() };
+    if hub_mode == 0 && hub2_mode == 0 {
+        return None;
+    }
+    if pci_device != nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+        || !(1..=13).contains(&hub_mode)
+        || hub2_mode > 1
+        || (hub2_mode != 0 && hub_mode == 0)
+    {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0001 | (hub_mode << 8) | hub2_mode) };
+        return Some(-22);
+    }
+
+    let Ok(mut g) = (unsafe { lease.lock_register_io() }) else {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0002) };
+        return Some(-5);
+    };
+
+    if restore_gm200_m40_hub_state_locked(&mut g).is_some() {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0xdead_0003) };
+        return Some(-5);
+    }
+
+    if g.retained_gm200_hub_plls().is_none() {
+        match nv_rs_core::gpu::gm200_clock_boost::enable_m40_hub_plls_mode(
+            &mut g,
+            pci_device,
+            hub_mode,
+            &mut |us| unsafe { nv_rs_os_busy_us(us) },
+            &mut |code, value| unsafe { nv_rs_bringup_note(pci, code, value) },
+        ) {
+            Ok(saved) => g.retain_gm200_hub_plls(saved),
+            Err(code) => {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0x8000_0000 | code) };
+                return Some(-5);
+            }
+        }
+    }
+
+    if hub2_mode == 1 && g.retained_gm200_hub2().is_none() {
+        let Some(orig_180) = g
+            .read(0x13_7180)
+            .ok()
+            .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
+        else {
+            let _ = restore_gm200_m40_hub_state_locked(&mut g);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e1, 0xdead_0001) };
+            return Some(-5);
+        };
+        let Some(orig_270) = g
+            .read(0x13_7270)
+            .ok()
+            .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
+        else {
+            let _ = restore_gm200_m40_hub_state_locked(&mut g);
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_04e1, 0xdead_0002) };
+            return Some(-5);
+        };
+
+        // Persist before the first HUB2 write, including the case where a bus error
+        // is reported after the device accepted the write.
+        g.retain_gm200_hub2((orig_180, orig_270));
+        let writes_ok = (orig_180 == 0x2000_0003 || g.write(0x13_7180, 0x2000_0003).is_ok())
+            && g.write(0x13_7270, 0x8710_0001).is_ok();
+        if writes_ok {
+            unsafe { nv_rs_os_busy_us(100) };
+        }
+        let post_180 = g.read(0x13_7180).unwrap_or(u32::MAX);
+        let post_270 = g.read(0x13_7270).unwrap_or(u32::MAX);
+        if !writes_ok || post_180 != 0x2000_0003 || post_270 != 0x8710_0001 {
+            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_04e1,
+                    0xdead_0003 | (u32::from(restore_failed) << 8),
+                );
+            }
+            return Some(-5);
+        }
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4c47_04e1, post_270);
+            nv_rs_bringup_note(pci, 0x4c47_04e2, post_180);
+        }
+    }
+
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04e0, 0x0001_0000 | (hub_mode << 8) | hub2_mode) };
+    None
+}
+
+/// Retire/restore the M40 hub clocks only after runtime engines have been
+/// confirmed quiescent. If restoration is uncertain, KernelGpu retains the
+/// exact snapshot and refuses owner close rather than freeing it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm200_m40_hub_state(lease: &GpuLease) -> Option<i32> {
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut g) => restore_gm200_m40_hub_state_locked(&mut g),
+        Err(err) => Some(err),
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct Gm200M40RuntimeGovernors {
     core: nv_rs_core::gpu::m40_coreclk_governor::M40CoreclkGovernor,
@@ -6225,6 +6380,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
+            #[cfg(not(nv_rs_edu_guest))]
+            if profile.id == ChipId::Gm200
+                && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+            {
+                if let Some(err) = enable_gm200_m40_hub_state(pci, lease, pci_device) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_04e3, err as u32) };
+                }
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -6418,6 +6581,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
 
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut hub_restore_err = if retired.is_ok()
+                && restore_err.is_none()
+                && park_err.is_none()
+                && !gm200_memclk_restore_failed
+                && profile.id == ChipId::Gm200
+                && pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+            {
+                restore_gm200_m40_hub_state(lease)
+            } else {
+                None
+            };
+            #[cfg(nv_rs_edu_guest)]
+            let hub_restore_err: Option<i32> = None;
             // Unlock GM200 WPR1 on teardown via ACR unload ONLY once runtime engine retirement is
             // confirmed; resetting PMU while runlists/channels remain unretired is unsafe.
             let mut unload_err: Option<i32> = None;
@@ -6460,7 +6637,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             }
-            return restore_err.or(park_err).or(unload_err).map_or(retired, Err);
+            return restore_err
+                .or(park_err)
+                .or(unload_err)
+                .or(hub_restore_err.take())
+                .map_or(retired, Err);
         }
     }
 
