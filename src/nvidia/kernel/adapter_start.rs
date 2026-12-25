@@ -6170,7 +6170,8 @@ fn memclk_error_code(err: crate::gm200_pmu_script::MemclkRunError) -> u32 {
 #[inline(never)]
 fn apply_gm200_clock_startup_policy(g: &mut LockedGpuRegisters) -> bool {
     // Clock changes are explicitly opt-in. Mode 0 remains the stock default;
-    // mode 1 is divider-only; mode 2 uses VBIOS/voltage-checked GPCPLL.
+    // mode 1 is divider-only; mode 2 is integer VBIOS/voltage-checked GPCPLL;
+    // mode 4 is the M40-only fractional-SDM GPCPLL path with the same VBIOS/VF checks.
     // Mode 3 is the legacy direct REFMPLL/MCLK path and is never used on M40.
     let clock_mode_raw = unsafe { nv_rs_gm200_core_clock_mode() };
     let requested_gpc_khz = unsafe { nv_rs_gm200_gpc_khz() };
