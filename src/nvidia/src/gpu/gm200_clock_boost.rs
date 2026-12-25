@@ -536,6 +536,218 @@ pub fn plan_gpc_pll_coeff(
     best.ok_or(GpcPlanError::NoValidSolution)
 }
 
+/// Maxwell GPCPLL signed SDM encoding: the hardware/telemetry formula is
+/// \`N_eff = N + 1/2 + SDM_DIN/32\`, with SDM_DIN stored as a signed byte in
+/// \`GPC_CFG2[7:0]\` and enabled by \`GPC_DVFS1[29]\` (see \`maxwell_clock.rs\`).
+const GPC_SDM_SCALE: u128 = 8192;
+const GPC_SDM_BYTE_MIN: i8 = -16;
+const GPC_SDM_BYTE_MAX: i8 = 16;
+
+fn check_sdm_coeff_against_record(
+    ref_khz: u32,
+    m: u8,
+    n: u8,
+    pl: u8,
+    sdm_din: i8,
+    rec: &PllInfoRecord,
+) -> Result<(u32, u32, u32, u128, u128), GpcPlanError> {
+    if m == 0 || n == 0 || pl == 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    if m < rec.min_m || m > rec.max_m {
+        return Err(GpcPlanError::MOutOfRange { m });
+    }
+    if n < rec.min_n || n > rec.max_n {
+        return Err(GpcPlanError::NOutOfRange { n });
+    }
+    if pl < rec.min_pl || pl > rec.max_pl {
+        return Err(GpcPlanError::PlOutOfRange { pl });
+    }
+    if !(GPC_SDM_BYTE_MIN..=GPC_SDM_BYTE_MAX).contains(&sdm_din) {
+        return Err(GpcPlanError::SdmOutOfRange { sdm_din });
+    }
+
+    let ref_num = u128::from(ref_khz);
+    let m_num = u128::from(m);
+    let min_u = u128::from(rec.min_u_mhz) * 1000 * m_num;
+    let max_u = u128::from(rec.max_u_mhz) * 1000 * m_num;
+    if ref_num < min_u || ref_num > max_u {
+        return Err(GpcPlanError::UOutOfRange {
+            u_khz: ref_khz / u32::from(m),
+        });
+    }
+
+    // This is the same fixed-point expression used by maxwell_clock.rs when decoding live
+    // GM200 GPCPLL clocks: (N * 8192 + (signed_sdm_byte << 8) + 4096) / 8192.
+    let n_scaled = i128::from(n) * GPC_SDM_SCALE as i128
+        + (i128::from(sdm_din) << 8)
+        + (GPC_SDM_SCALE as i128 / 2);
+    if n_scaled <= 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    let vco_num = ref_num * n_scaled as u128;
+    let vco_den = m_num * GPC_SDM_SCALE;
+    let min_vco = u128::from(rec.min_vco_mhz) * 1000 * vco_den;
+    let max_vco = u128::from(rec.max_vco_mhz) * 1000 * vco_den;
+    if vco_num < min_vco || vco_num > max_vco {
+        return Err(GpcPlanError::VcoOutOfRange {
+            vco_khz: u32::try_from(vco_num / vco_den).unwrap_or(u32::MAX),
+        });
+    }
+
+    let vco_khz = u32::try_from(vco_num / vco_den).map_err(|_| GpcPlanError::InvalidCoeff)?;
+    // Mirror maxwell_clock.rs integer truncation order: VCO, PL divider, then 2x-domain -> 1x.
+    let out_1x_khz = vco_khz / u32::from(pl) / 2;
+    let out_den = vco_den * u128::from(pl) * 2;
+    Ok((
+        ref_khz / u32::from(m),
+        vco_khz,
+        out_1x_khz,
+        vco_num,
+        out_den,
+    ))
+}
+
+/// Validates a fractional GM200 GPCPLL tuple against both VBIOS PLL records and the
+/// VPSTATE 1.0 boost ceiling. Returns the live-readback-equivalent 1x frequency in kHz.
+pub fn validate_gpc_pll_sdm_coeff(
+    ref_khz: u32,
+    coeff: u32,
+    sdm_din: i8,
+    limits: &GpcVbiosLimits,
+) -> Result<u32, GpcPlanError> {
+    let cap_khz = limits
+        .vpstate_boost_khz
+        .ok_or(GpcPlanError::MissingBoostLimit)?;
+    let min_ref_khz = u32::from(limits.ref_min_mhz).saturating_mul(1000);
+    let max_ref_khz = u32::from(limits.ref_max_mhz).saturating_mul(1000);
+    if min_ref_khz == 0
+        || max_ref_khz < min_ref_khz
+        || ref_khz < min_ref_khz
+        || ref_khz > max_ref_khz
+    {
+        return Err(GpcPlanError::RefOutOfRange {
+            ref_khz,
+            min_khz: min_ref_khz,
+            max_khz: max_ref_khz,
+        });
+    }
+    if (coeff & !0x003f_ffff) != 0 {
+        return Err(GpcPlanError::InvalidCoeff);
+    }
+    let m = (coeff & 0xff) as u8;
+    let n = ((coeff >> 8) & 0xff) as u8;
+    let pl = ((coeff >> 16) & 0x3f) as u8;
+
+    let first_err = match check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, &limits.rec0) {
+        Ok((_u, _vco, out_1x_khz, out_num, out_den)) => {
+            if out_num > u128::from(cap_khz) * out_den {
+                return Err(GpcPlanError::ExceedsVbiosMax {
+                    out_1x_khz,
+                    max_khz: cap_khz,
+                });
+            }
+            return Ok(out_1x_khz);
+        }
+        Err(e) => e,
+    };
+    if let Some(rec1) = &limits.rec1 {
+        if let Ok((_u, _vco, out_1x_khz, out_num, out_den)) =
+            check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, rec1)
+        {
+            if out_num > u128::from(cap_khz) * out_den {
+                return Err(GpcPlanError::ExceedsVbiosMax {
+                    out_1x_khz,
+                    max_khz: cap_khz,
+                });
+            }
+            return Ok(out_1x_khz);
+        }
+    }
+    Err(first_err)
+}
+
+/// Selects the highest fractional Maxwell GPCPLL frequency not exceeding the requested
+/// clock or either VBIOS limit. Only the documented signed 8-bit SDM range (-16..=16)
+/// is considered; invalid references, coefficients, VCOs, and over-ceiling solutions fail closed.
+pub fn plan_gpc_pll_sdm(
+    ref_khz: u32,
+    requested_gpc_khz: u32,
+    limits: &GpcVbiosLimits,
+) -> Result<GpcPllPlan, GpcPlanError> {
+    let cap_khz = limits
+        .vpstate_boost_khz
+        .ok_or(GpcPlanError::MissingBoostLimit)?;
+    let min_ref_khz = u32::from(limits.ref_min_mhz).saturating_mul(1000);
+    let max_ref_khz = u32::from(limits.ref_max_mhz).saturating_mul(1000);
+    if min_ref_khz == 0
+        || max_ref_khz < min_ref_khz
+        || ref_khz < min_ref_khz
+        || ref_khz > max_ref_khz
+    {
+        return Err(GpcPlanError::RefOutOfRange {
+            ref_khz,
+            min_khz: min_ref_khz,
+            max_khz: max_ref_khz,
+        });
+    }
+    let clamped_from_khz = if requested_gpc_khz == 0 {
+        DEFAULT_SAFE_GPC_KHZ
+    } else {
+        requested_gpc_khz
+    };
+    let target_khz = clamped_from_khz.min(cap_khz);
+
+    let records = [(0u8, Some(&limits.rec0)), (1u8, limits.rec1.as_ref())];
+    let mut best: Option<(u128, u128, GpcPllPlan)> = None;
+    for (record_index, rec_opt) in records {
+        let Some(rec) = rec_opt else { continue };
+        for pl in rec.min_pl.max(1)..=rec.max_pl.min(0x3f) {
+            for m in rec.min_m.max(1)..=rec.max_m {
+                for n in rec.min_n.max(1)..=rec.max_n {
+                    for sdm_din in GPC_SDM_BYTE_MIN..=GPC_SDM_BYTE_MAX {
+                        let Ok((u_khz, vco_khz, out_1x_khz, out_num, out_den)) =
+                            check_sdm_coeff_against_record(ref_khz, m, n, pl, sdm_din, rec)
+                        else {
+                            continue;
+                        };
+                        if out_num > u128::from(target_khz) * out_den
+                            || out_num > u128::from(cap_khz) * out_den
+                        {
+                            continue;
+                        }
+
+                        let coeff =
+                            (u32::from(pl) << 16) | (u32::from(n) << 8) | u32::from(m);
+                        let plan = GpcPllPlan {
+                            coeff,
+                            m,
+                            n,
+                            pl,
+                            ref_khz,
+                            u_khz,
+                            vco_khz,
+                            out_1x_khz,
+                            clamped_from_khz,
+                            cap_khz,
+                            record_index,
+                            sdm_din: Some(sdm_din),
+                        };
+                        let better = best.as_ref().is_none_or(|(best_num, best_den, _)| {
+                            out_num * *best_den > *best_num * out_den
+                        });
+                        if better {
+                            best = Some((out_num, out_den, plan));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, _, plan)| plan)
+        .ok_or(GpcPlanError::NoValidSolution)
+}
+
 /// Reads `GPCPLL` VBIOS limits directly through BAR0 `PROM_BASE` (`0x30_0000`) 32-bit
 /// reads with zero heap or stack ROM buffer. Fails closed on any PRI/bus fault.
 ///
