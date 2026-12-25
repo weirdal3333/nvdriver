@@ -5853,6 +5853,70 @@ fn gm200_m40_governor_tick(
         }
     }
 
+    // When both clocks are returning to idle, run the PMU memory-clock
+    // down sequence while P0 VID0 and the hub clocks are still available.
+    // Only after DRAM has returned to its stock clock may the core path
+    // restore GPC, HUB2, hub PLLs and finally VID0.
+    if mem_action == M40MemclkAction::Down && governors.mem_active.is_some() {
+        let result = match down_guard.as_mut() {
+            Some(guard) => gm200_m40_run_memclk_locked(
+                guard,
+                store,
+                false,
+                M40MemclkTarget::Off,
+            ),
+            None => Err(crate::gm200_pmu_script::MemclkRunError::PreSend(-5)),
+        };
+        match result {
+            Ok(()) => {
+                governors.mem_active = None;
+                governors.mem.transition_succeeded(M40MemclkAction::Down);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
+            }
+            Err(err) => {
+                if matches!(
+                    err,
+                    crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
+                ) {
+                    governors.mem_gate_uncertain = true;
+                    store.mark_stopped();
+                    gm200_set_acr_recovery_pending(pci);
+                }
+                governors.mem.transition_failed(true);
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err)) };
+            }
+        }
+        // A sent PMU command with uncertain GATE ownership forbids all further
+        // BAR0 clock/voltage operations in this tick.
+        if governors.mem_gate_uncertain {
+            return;
+        }
+    }
+
+    // Recheck activity after a possibly long PMU downshift before lowering
+    // the core voltage. A new submission or invalid engine sample cancels it.
+    if mem_action == M40MemclkAction::Down
+        && core_action == M40CoreclkAction::Down
+        && thermal_safe
+    {
+        if let Some(guard) = down_guard.as_mut() {
+            let current_epoch = crate::rmapi_node::gpu_activity_epoch(gpu_id);
+            let recheck_busy = if current_epoch != activity_epoch {
+                governors.last_activity_epoch = current_epoch;
+                Some(true)
+            } else {
+                gm200_m40_read_activity_and_thermal(guard).0
+            };
+            if recheck_busy != Some(false) {
+                governors.core.observe(recheck_busy, elapsed_ms);
+                core_action = M40CoreclkAction::None;
+            }
+        } else {
+            governors.core.observe(None, elapsed_ms);
+            core_action = M40CoreclkAction::None;
+        }
+    }
+
     match core_action {
         M40CoreclkAction::Up => {
             if gm200_m40_core_up_transition(pci, lease, governors.hub_state_managed) {
@@ -5914,38 +5978,9 @@ fn gm200_m40_governor_tick(
                 }
             }
         }
-        M40MemclkAction::Down => {
-            if governors.mem_active.is_some() {
-                let result = match down_guard.as_mut() {
-                    Some(guard) => gm200_m40_run_memclk_locked(
-                        guard,
-                        store,
-                        false,
-                        M40MemclkTarget::Off,
-                    ),
-                    None => Err(crate::gm200_pmu_script::MemclkRunError::PreSend(-5)),
-                };
-                match result {
-                    Ok(()) => {
-                        governors.mem_active = None;
-                        governors.mem.transition_succeeded(M40MemclkAction::Down);
-                        unsafe { nv_rs_bringup_note(pci, 0x4c47_02ec, 405_000) };
-                    }
-                    Err(err) => {
-                        if matches!(
-                            err,
-                            crate::gm200_pmu_script::MemclkRunError::PostSendGateUncertain(_)
-                        ) {
-                            governors.mem_gate_uncertain = true;
-                            store.mark_stopped();
-                            gm200_set_acr_recovery_pending(pci);
-                        }
-                        governors.mem.transition_failed(true);
-                        unsafe { nv_rs_bringup_note(pci, 0x4c47_02eb, memclk_error_code(err)) };
-                    }
-                }
-            }
-        }
+        // Down was executed before the core transition above so VID0
+        // remains at stock P0 until the PMU has returned DRAM to 405 MHz.
+        M40MemclkAction::Down => {}
         M40MemclkAction::None => {}
     }
 }
