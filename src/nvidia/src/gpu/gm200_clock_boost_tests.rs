@@ -1442,7 +1442,12 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     rollback_fail.fail_ltc_lock = true;
     rollback_fail.fail_restore = true;
     assert_eq!(
-        enable_m40_hub_plls(&mut rollback_fail, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {}),
+        enable_m40_hub_plls(
+            &mut rollback_fail,
+            PCI_DEVICE_TESLA_M40,
+            |_| {},
+            &mut |_, _| {}
+        ),
         Err(0x8000_8041)
     );
 }
