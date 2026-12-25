@@ -5241,9 +5241,28 @@ fn poll_legacy_ina3221(
                 | u32::from(ack_ports[i] & 0x03ff);
             i += 1;
         }
+        let override_rb = if probe_override {
+            if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
+                if let Ok(prev) = regs.read32(ov_reg) {
+                    let _ = regs.write32(
+                        ov_reg,
+                        OVERRIDE_SIGNALS_ENABLE | OVERRIDE_SCL_OUT | OVERRIDE_SDA_OUT,
+                    );
+                    let rb = regs.read32(ov_reg).unwrap_or(0) as u8;
+                    let _ = regs.write32(ov_reg, prev & !OVERRIDE_SIGNALS_ENABLE);
+                    rb
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         return LegacyIna3221Poll::Unavailable {
             code: 4,
-            override_rb: 0,
+            override_rb,
             retryable: true,
             scan_notes: Some(scan_notes),
         };
