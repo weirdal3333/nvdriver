@@ -95,7 +95,7 @@ MODULE_PARM_DESC(gm200_memclk_idle_ms,
                  "Continuous idle time before Tesla M40 memory downshift (500..30000 ms; default 2000)");
 module_param(gm200_p0_hub, uint, 0444);
 MODULE_PARM_DESC(gm200_p0_hub,
-                 "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL: 0=off, 1=stock-like P0; restored after clean runtime retirement");
+                 "Opt-in Tesla M40 P0 XBARPLL/LTCPLL/SYSPLL: 0=off, 1=validated P0, 5=lower-LTC fallback, 11=exact stock-580 LTC coefficient; restored after clean runtime retirement");
 module_param(gm200_hub2, uint, 0444);
 MODULE_PARM_DESC(gm200_hub2,
                  "Opt-in Tesla M40 HUB2CLK: 0=off, 1=stock 580 P0 HUB2CLK; requires gm200_p0_hub and is restored after clean runtime retirement");
