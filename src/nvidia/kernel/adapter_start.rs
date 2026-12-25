@@ -5533,7 +5533,7 @@ fn enable_gm200_m40_hub_state(
             .ok()
             .filter(|value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(*value))
         else {
-            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            let restore_failed = restore_gm200_m40_hub_state_locked(pci, &mut g).is_some();
             unsafe {
                 nv_rs_bringup_note(
                     pci,
@@ -5555,7 +5555,7 @@ fn enable_gm200_m40_hub_state(
         let post_180 = g.read(0x13_7180).unwrap_or(u32::MAX);
         let post_270 = g.read(0x13_7270).unwrap_or(u32::MAX);
         if !writes_ok || post_180 != 0x2000_0003 || post_270 != 0x8710_0001 {
-            let restore_failed = restore_gm200_m40_hub_state_locked(&mut g).is_some();
+            let restore_failed = restore_gm200_m40_hub_state_locked(pci, &mut g).is_some();
             unsafe {
                 nv_rs_bringup_note(
                     pci,
