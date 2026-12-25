@@ -30,6 +30,10 @@ impl Window {
     pub fn recovery_required(&self) -> bool {
         self.restore.is_some()
     }
+    /// 64 KiB window number that a pending recovery must restore.
+    pub fn recovery_window(&self) -> Option<u32> {
+        self.restore.map(|base| (base >> 16) as u32)
+    }
     /// Refresh from an actual serialized1700 read before another owner uses
     /// this software cache. Non-VID windows are refused, never repurposed as an
     /// unowned SYS mapping. Pending recovery must be completed first.

@@ -2287,28 +2287,78 @@ fn nvenc_ucode_vram(vram_usable: u64) -> u64 {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn pramin_copy_bytes(regs: &mut LockedGpuRegisters, vram_phys: u64, src: &[u8]) {
-    let saved = RegisterIo::read32(regs, 0x1700).unwrap_or(0);
+fn pramin_copy_bytes(
+    regs: &mut LockedGpuRegisters,
+    vram_phys: u64,
+    src: &[u8],
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+    let pci = regs.pci_token();
+    let _pramin = regs.try_lock_pramin()?;
+    let saved = RegisterIo::read32(regs, 0x1700).map_err(|status| status.0 as i32)?;
+    if is_pri_fault_word(saved) {
+        return Err(-5);
+    }
+
     let mut off = 0usize;
     let mut cur_win = u32::MAX;
+    let mut result: Result<(), i32> = Ok(());
     while off < src.len() {
         let addr = vram_phys + off as u64;
         let win = (addr >> 16) as u32;
         if win != cur_win {
-            let _ = RegisterIo::write32(regs, 0x1700, win);
-            cur_win = win;
+            if let Err(e) = RegisterIo::write32(regs, 0x1700, win) {
+                result = Err(e.0 as i32);
+                break;
+            }
+            let readback = match RegisterIo::read32(regs, 0x1700) {
+                Ok(value) if value == win && !is_pri_fault_word(value) => value,
+                Ok(_) => {
+                    result = Err(-5);
+                    break;
+                }
+                Err(e) => {
+                    result = Err(e.0 as i32);
+                    break;
+                }
+            };
+            cur_win = readback;
         }
         let b0 = src[off];
         let b1 = if off + 1 < src.len() { src[off + 1] } else { 0 };
         let b2 = if off + 2 < src.len() { src[off + 2] } else { 0 };
         let b3 = if off + 3 < src.len() { src[off + 3] } else { 0 };
-        let w = u32::from_le_bytes([b0, b1, b2, b3]);
-        let _ = RegisterIo::write32(regs, 0x70_0000 + ((addr & 0xffff) as u32), w);
+        let word = u32::from_le_bytes([b0, b1, b2, b3]);
+        if let Err(e) = RegisterIo::write32(regs, 0x70_0000 + ((addr & 0xffff) as u32), word) {
+            result = Err(e.0 as i32);
+            break;
+        }
         off += 4;
     }
-    let _ = RegisterIo::write32(regs, 0x1700, saved);
-    let _ = RegisterIo::write32(regs, 0x7_0000, 1);
-    let _ = RegisterIo::read32(regs, 0x7_0000);
+
+    let restored = crate::gpu::pramin_verify_restore(
+        pci,
+        regs,
+        saved,
+        |r, value| RegisterIo::write32(r, 0x1700, value).is_ok(),
+        |r| RegisterIo::read32(r, 0x1700).ok(),
+    );
+    result?;
+    if !restored {
+        return Err(-5);
+    }
+    RegisterIo::write32(regs, 0x7_0000, 1).map_err(|status| status.0 as i32)?;
+    for _ in 0..10_000 {
+        let value = RegisterIo::read32(regs, 0x7_0000).map_err(|status| status.0 as i32)?;
+        if is_pri_fault_word(value) {
+            return Err(-5);
+        }
+        if value & 1 == 0 {
+            return Ok(());
+        }
+    }
+    Err(-110)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -2698,7 +2748,10 @@ fn runtime_nvenc_boot_all(
         return;
     }
     let ucode_vram = nvenc_ucode_vram(vram_usable);
-    pramin_copy_bytes(regs, ucode_vram, img_buf);
+    if pramin_copy_bytes(regs, ucode_vram, img_buf).is_err() {
+        notes.note(0x5649_000f, 4);
+        return;
+    }
     drop(img_store);
     drop(ws_store);
 

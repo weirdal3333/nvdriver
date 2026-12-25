@@ -320,6 +320,9 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
         if words.is_empty() {
             return Ok(());
         }
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(u32::MAX);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -328,9 +331,10 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             let addr = vram_addr + (i as u64) * 4;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
-                    .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
-                {
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).and_then(|()| {
+                    let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+                    if rb == win { Ok(()) } else { Err(rb) }
+                }) {
                     result = Err(e);
                     break;
                 }
@@ -343,8 +347,17 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
             }
             i += 1;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
-            .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(u32::MAX)
+        };
         result.and(restore_res)
     }
 }
@@ -353,6 +366,9 @@ unsafe fn pramin_write_words(pci: *mut c_void, vram_addr: u64, words: &[u32]) ->
 #[inline(never)]
 unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> Result<(), u32> {
     unsafe {
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(u32::MAX);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
         let mut cur_win = u32::MAX;
         let mut result = Ok(());
@@ -361,9 +377,10 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> R
             let addr = vram_addr + off_bytes;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win)
-                    .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()))
-                {
+                if let Err(e) = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).and_then(|()| {
+                    let rb = rd32_valid(pci, REG_PBUS_BAR0_WINDOW)?;
+                    if rb == win { Ok(()) } else { Err(rb) }
+                }) {
                     result = Err(e);
                     break;
                 }
@@ -376,8 +393,17 @@ unsafe fn pramin_zero_vram(pci: *mut c_void, vram_addr: u64, byte_len: u64) -> R
             }
             off_bytes += 4;
         }
-        let restore_res = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win)
-            .and_then(|()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map(|_| ()));
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(u32::MAX)
+        };
         result.and(restore_res)
     }
 }
@@ -442,6 +468,9 @@ unsafe fn setup_maxwell_bar1(
         }
 
         // Populate big-page PTs and PDEs using checked MMIO so any BAR0 fault aborts before bind.
+        let Some(pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return;
+        };
         let Ok(saved_win) = rd32_valid(pci, REG_PBUS_BAR0_WINDOW) else {
             return;
         };
@@ -458,7 +487,7 @@ unsafe fn setup_maxwell_bar1(
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
                     if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                        || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                        || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                     {
                         pt_ok = false;
                         break;
@@ -482,7 +511,7 @@ unsafe fn setup_maxwell_bar1(
             let win = (pde_addr >> 16) as u32;
             if win != cur_win {
                 if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                 {
                     pt_ok = false;
                     break;
@@ -498,8 +527,14 @@ unsafe fn setup_maxwell_bar1(
             }
             pde_idx += 1;
         }
-        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+        let restore_ok = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), w| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, w).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        );
+        drop(pramin);
         if !pt_ok || !restore_ok {
             return;
         }
@@ -551,14 +586,28 @@ unsafe fn setup_maxwell_bar1(
             return;
         }
 
-        // Flush Maxwell MMU TLB for BAR1 PDB and require valid readback confirming DONE.
+        // Flush Maxwell MMU TLB for BAR1 PDB: wait for `PRI_FIFO_SPACE` (`0x100c80[23:16] != 0`,
+        // `_nv040645rm`) first, then require valid readback confirming `PRI_FIFO_EMPTY`.
+        let mut space_ok = false;
+        tries = 0;
+        while tries < 1000 {
+            if rd32_valid(pci, REG_PFB_PRI_MMU_CTRL)
+                .is_ok_and(|st| (st & 0x00ff_0000) != 0)
+            {
+                space_ok = true;
+                break;
+            }
+            delay_us(10);
+            tries += 1;
+        }
         let mut inv_ok = false;
-        if wr32_checked(
-            pci,
-            REG_PFB_PRI_MMU_INVALIDATE_PDB,
-            mmu_invalidate_pdb_vidmem(pdb_phys),
-        )
-        .is_ok()
+        if space_ok
+            && wr32_checked(
+                pci,
+                REG_PFB_PRI_MMU_INVALIDATE_PDB,
+                mmu_invalidate_pdb_vidmem(pdb_phys),
+            )
+            .is_ok()
             && wr32_checked(pci, REG_PFB_PRI_MMU_INVALIDATE, MMU_INVALIDATE_BAR1).is_ok()
         {
             tries = 0;
@@ -653,6 +702,9 @@ pub(crate) fn map_maxwell_bar1_userd(
         let count = bytes / page_bytes;
         let pt_phys = pt_base + pde_idx * 0x4000;
 
+        let Some(_pramin) = crate::gpu::pramin_try_lock(pci) else {
+            return Err(None);
+        };
         let saved_win = rd32_valid(pci, REG_PBUS_BAR0_WINDOW).map_err(|_| None)?;
         let mut cur_win = u32::MAX;
         let mut wrote_any_pte = false;
@@ -665,7 +717,7 @@ pub(crate) fn map_maxwell_bar1_userd(
             let win = (addr >> 16) as u32;
             if win != cur_win {
                 if wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_err()
-                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_err()
+                    || rd32_valid(pci, REG_PBUS_BAR0_WINDOW) != Ok(win)
                 {
                     write_ok = false;
                     break;
@@ -688,8 +740,13 @@ pub(crate) fn map_maxwell_bar1_userd(
             }
             i += 1;
         }
-        let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
-            && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
+        let restore_ok = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut (),
+            saved_win,
+            |(), win| wr32_checked(pci, REG_PBUS_BAR0_WINDOW, win).is_ok(),
+            |()| rd32_valid(pci, REG_PBUS_BAR0_WINDOW).ok(),
+        );
         if !write_ok || !restore_ok {
             return Err(wrote_any_pte.then_some(va_base));
         }

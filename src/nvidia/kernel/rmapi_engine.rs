@@ -2469,23 +2469,83 @@ impl DynBar1Io for Gv100Bar1Io<'_> {
     }
 }
 
-fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
+#[inline(never)]
+fn pramin_select_window_checked_pci(pci: *mut c_void, win: u32) -> Result<(), NvStatus> {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(win) {
+        return Err(status::INVALID_STATE);
+    }
+    pci_write32_checked(pci, PRAMIN_WIN_REG, win)?;
+    let readback = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) || readback != win {
+        return Err(status::INVALID_STATE);
+    }
+    Ok(())
+}
+
+fn pramin_read32_checked_pci(pci: *mut c_void, phys: u64) -> Result<u32, NvStatus> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(status::INVALID_STATE)?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
-    if saved == u32::MAX {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+        return Err(status::INVALID_STATE);
+    }
+    let res = (|| {
+        pramin_select_window_checked_pci(pci, (phys >> 16) as u32)?;
+        let value = pci_read32_checked(pci, PRAMIN_BASE + (phys & 0xffff))?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(value)
+    })();
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
+    let val = res?;
+    restore?;
+    Ok(val)
+}
+
+fn pramin_read64_checked_pci(pci: *mut c_void, phys: u64) -> Result<u64, NvStatus> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(status::INVALID_STATE)?;
+    let saved = pci_read32_checked(pci, PRAMIN_WIN_REG)?;
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
         return Err(status::INVALID_STATE);
     }
     let win_lo = (phys >> 16) as u32;
     let win_hi = ((phys + 4) >> 16) as u32;
     let res = (|| {
-        pci_write32_checked(pci, PRAMIN_WIN_REG, win_lo)?;
+        pramin_select_window_checked_pci(pci, win_lo)?;
         let lo = pci_read32_checked(pci, PRAMIN_BASE + (phys & 0xffff))?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(lo) {
+            return Err(status::INVALID_STATE);
+        }
         if win_hi != win_lo {
-            pci_write32_checked(pci, PRAMIN_WIN_REG, win_hi)?;
+            pramin_select_window_checked_pci(pci, win_hi)?;
         }
         let hi = pci_read32_checked(pci, PRAMIN_BASE + ((phys + 4) & 0xffff))?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(hi) {
+            return Err(status::INVALID_STATE);
+        }
         Ok(u64::from(lo) | (u64::from(hi) << 32))
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     let val = res?;
     restore?;
     Ok(val)
@@ -2496,23 +2556,34 @@ fn pramin_write_pair_checked_pci(
     first: (u64, u32),
     second: (u64, u32),
 ) -> Result<(), (NvStatus, bool)> {
+    let _pramin = crate::gpu::pramin_try_lock(pci).ok_or((status::INVALID_STATE, false))?;
     let saved = pci_read32_checked(pci, PRAMIN_WIN_REG).map_err(|st| (st, false))?;
-    if saved == u32::MAX {
+    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
         return Err((status::INVALID_STATE, false));
     }
     let win_first = (first.0 >> 16) as u32;
     let win_second = (second.0 >> 16) as u32;
     let mut may_have_stored = false;
     let res = (|| {
-        pci_write32_checked(pci, PRAMIN_WIN_REG, win_first)?;
+        pramin_select_window_checked_pci(pci, win_first)?;
         may_have_stored = true;
         pci_write32_checked(pci, PRAMIN_BASE + (first.0 & 0xffff), first.1)?;
         if win_second != win_first {
-            pci_write32_checked(pci, PRAMIN_WIN_REG, win_second)?;
+            pramin_select_window_checked_pci(pci, win_second)?;
         }
         pci_write32_checked(pci, PRAMIN_BASE + (second.0 & 0xffff), second.1)
     })();
-    let restore = pci_write32_checked(pci, PRAMIN_WIN_REG, saved);
+    let restore = if crate::gpu::pramin_verify_restore(
+        pci,
+        &mut (),
+        saved,
+        |(), w| pci_write32_checked(pci, PRAMIN_WIN_REG, w).is_ok(),
+        |()| pci_read32_checked(pci, PRAMIN_WIN_REG).ok(),
+    ) {
+        Ok(())
+    } else {
+        Err(status::INVALID_STATE)
+    };
     if let Err(st) = res {
         return Err((st, may_have_stored));
     }
@@ -3895,8 +3966,9 @@ impl LiveEngine {
     }
 
     fn pramin_zero_checked(&self, phys: u64, bytes: u64) -> Result<(), NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
             return Err(status::INVALID_STATE);
         }
         let res = (|| {
@@ -3906,7 +3978,7 @@ impl LiveEngine {
                 let addr = phys + off;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                    pramin_select_window_checked_pci(self.pci, win)?;
                     cur_win = win;
                 }
                 self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), 0)?;
@@ -3914,7 +3986,17 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         res?;
         restore
     }
@@ -3930,51 +4012,113 @@ impl LiveEngine {
     }
 
     fn pramin_write32(&self, phys: u64, val: u32) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        self.wr32(PRAMIN_BASE + (phys & 0xffff), val);
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
+        let write = pramin_select_window_checked_pci(self.pci, (phys >> 16) as u32)
+            .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), val));
+        let restored = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
+        let _ = write.and(if restored { Ok(()) } else { Err(status::INVALID_STATE) });
     }
 
     fn pramin_write32_checked(&self, phys: u64, value: u32) -> Result<(), NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
             return Err(status::INVALID_STATE);
         }
-        let write = self.pci_write32_checked(PRAMIN_WIN_REG, (phys >> 16) as u32)
+        let write = pramin_select_window_checked_pci(self.pci, (phys >> 16) as u32)
             .and_then(|()| self.pci_write32_checked(PRAMIN_BASE + (phys & 0xffff), value));
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         write.and(restore)
     }
 
     fn pramin_read32(&self, phys: u64) -> u32 {
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        self.wr32(PRAMIN_WIN_REG, (phys >> 16) as u32);
-        let val = self.rd32(PRAMIN_BASE + (phys & 0xffff));
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return u32::MAX;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return u32::MAX;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return u32::MAX;
+        }
+        let val = pramin_select_window_checked_pci(self.pci, (phys >> 16) as u32)
+            .and_then(|()| self.pci_read32_checked(PRAMIN_BASE + (phys & 0xffff)))
+            .ok()
+            .filter(|&value| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value))
+            .unwrap_or(u32::MAX);
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            return u32::MAX;
+        }
         val
     }
 
     fn pramin_zero(&self, phys: u64, bytes: u64) {
-        let saved = self.rd32(PRAMIN_WIN_REG);
+        let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+            return;
+        };
+        let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+            return;
+        };
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return;
+        }
         let mut off = 0u64;
         let mut cur_win = u32::MAX;
         while off < bytes {
             let addr = phys + off;
             let win = (addr >> 16) as u32;
             if win != cur_win {
-                self.wr32(PRAMIN_WIN_REG, win);
+                if pramin_select_window_checked_pci(self.pci, win).is_err() {
+                    break;
+                }
                 cur_win = win;
             }
-            self.wr32(PRAMIN_BASE + (addr & 0xffff), 0);
+            if self.pci_write32_checked(PRAMIN_BASE + (addr & 0xffff), 0).is_err() {
+                break;
+            }
             off += 4;
         }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        );
     }
 
     fn pramin_write64(&self, phys: u64, val: u64) {
-        self.pramin_write32(phys, val as u32);
-        self.pramin_write32(phys + 4, (val >> 32) as u32);
+        let _ = self.pramin_write64_checked(phys, val);
     }
 
     /// Copies `bytes` (4-byte aligned) of VRAM from `src` to `dst` via the BAR0 PRAMIN
@@ -3985,8 +4129,9 @@ impl LiveEngine {
         if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
-        if saved == u32::MAX || (saved >> 20) == 0xbad {
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
             return Err(status::INVALID_STATE);
         }
         let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
@@ -3999,15 +4144,19 @@ impl LiveEngine {
                 let addr = src + off + (i as u64) * 4;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    if let Err(st) = self.pci_write32_checked(PRAMIN_WIN_REG, win) {
+                    if let Err(st) = pramin_select_window_checked_pci(self.pci, win) {
                         res = Err(st);
                         break;
                     }
                     cur_win = win;
                 }
                 match self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff)) {
-                    Ok(v) => {
+                    Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => {
                         slot.write(v);
+                    }
+                    Ok(_) => {
+                        res = Err(status::INVALID_STATE);
+                        break;
                     }
                     Err(st) => {
                         res = Err(st);
@@ -4023,7 +4172,7 @@ impl LiveEngine {
                 let addr = dst + off + (i as u64) * 4;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    if let Err(st) = self.pci_write32_checked(PRAMIN_WIN_REG, win) {
+                    if let Err(st) = pramin_select_window_checked_pci(self.pci, win) {
                         res = Err(st);
                         break;
                     }
@@ -4040,7 +4189,17 @@ impl LiveEngine {
             }
             off += (chunk as u64) * 4;
         }
-        let restore_res = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore_res = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         res.and(restore_res)
     }
 
@@ -4048,37 +4207,7 @@ impl LiveEngine {
     /// window in 256-byte chunks to minimize window switches while keeping stack tiny.
     #[inline(never)]
     fn pramin_copy(&self, dst: u64, src: u64, bytes: u64) {
-        if (bytes & 3) != 0 || (dst & 3) != 0 || (src & 3) != 0 {
-            return;
-        }
-        let saved = self.rd32(PRAMIN_WIN_REG);
-        let mut buf = [core::mem::MaybeUninit::<u32>::uninit(); 64];
-        let mut off = 0u64;
-        while off < bytes {
-            let chunk = ((bytes - off) / 4).min(64) as usize;
-            let mut cur_win = u32::MAX;
-            for (i, slot) in buf.iter_mut().take(chunk).enumerate() {
-                let addr = src + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
-                }
-                slot.write(self.rd32(PRAMIN_BASE + (addr & 0xffff)));
-            }
-            cur_win = u32::MAX;
-            for (i, slot) in buf.iter().take(chunk).enumerate() {
-                let addr = dst + off + (i as u64) * 4;
-                let win = (addr >> 16) as u32;
-                if win != cur_win {
-                    self.wr32(PRAMIN_WIN_REG, win);
-                    cur_win = win;
-                }
-                self.wr32(PRAMIN_BASE + (addr & 0xffff), unsafe { slot.assume_init() });
-            }
-            off += (chunk as u64) * 4;
-        }
-        self.wr32(PRAMIN_WIN_REG, saved);
+        let _ = self.pramin_copy_checked(dst, src, bytes);
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -5629,6 +5758,7 @@ impl LiveEngine {
         phys: u64,
         bytes: u64,
     ) -> Result<Option<u64>, NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(status::INVALID_STATE)?;
         let saved = self.pci_read32_checked(PRAMIN_WIN_REG)?;
         if saved == u32::MAX {
             return Err(status::INVALID_STATE);
@@ -5640,11 +5770,11 @@ impl LiveEngine {
                 let addr = phys + off;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
-                    self.pci_write32_checked(PRAMIN_WIN_REG, win)?;
+                    pramin_select_window_checked_pci(self.pci, win)?;
                     cur_win = win;
                 }
                 let word = self.pci_read32_checked(PRAMIN_BASE + (addr & 0xffff))?;
-                if word == u32::MAX {
+                if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(word) {
                     return Err(status::INVALID_STATE);
                 }
                 if word != 0 {
@@ -5654,7 +5784,17 @@ impl LiveEngine {
             }
             Ok(None)
         })();
-        let restore = self.pci_write32_checked(PRAMIN_WIN_REG, saved);
+        let restore = if crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+        ) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        };
         let first_nz = res?;
         restore?;
         Ok(first_nz)
@@ -10743,21 +10883,11 @@ impl LiveEngine {
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
-        for rl in 0..MAX_RUNLISTS {
-            for b in 0..2 {
-                self.runlist_bufs[rl][b] = core::hint::black_box(0);
-            }
-            self.runlist_flip[rl] = 0;
-            self.runlist_pending[rl] = [false; 2];
-        }
+        self.clear_runlist_state();
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
-                    }
+                    self.clear_runlist_state();
                     self.vram_cursor = runlist_saved_cursor;
                     self.pci = core::ptr::null_mut();
                     return Err(-12);
@@ -12258,8 +12388,15 @@ impl LiveEngine {
                 match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                     ScrubCeOutcome::Done => {}
                     ScrubCeOutcome::Unavailable => {
-                        self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                        self.flush_bus();
+                        if let Err(st) = self
+                            .pramin_copy_checked(vram, self.gr_ctx_vram, main_sz)
+                            .and_then(|()| self.flush_bus_checked())
+                        {
+                            if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
+                                self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
+                            }
+                            return Err(st);
+                        }
                     }
                     ScrubCeOutcome::RetirePending { submitted } => {
                         // Quarantine only a destination that actually received a submitted copy
@@ -12321,8 +12458,19 @@ impl LiveEngine {
             match self.scrub_ce_copy(vram, self.gr_ctx_vram, main_sz, runlists) {
                 ScrubCeOutcome::Done => {}
                 ScrubCeOutcome::Unavailable => {
-                    self.pramin_copy(vram, self.gr_ctx_vram, main_sz);
-                    self.flush_bus();
+                    if let Err(st) = self
+                        .pramin_copy_checked(vram, self.gr_ctx_vram, main_sz)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        let _ = self.tsg_gr_ctxs.push(TsgGrCtx {
+                            active: false,
+                            group_id: 0,
+                            vram,
+                            zcull_mode: 1,
+                            zcull_va: 0,
+                        });
+                        return Err(st);
+                    }
                 }
                 ScrubCeOutcome::RetirePending { submitted } => {
                     if !submitted {
@@ -12477,7 +12625,10 @@ impl LiveEngine {
     }
 
     fn available(&self) -> bool {
-        !self.active && !self.runtime_bar1_reserved && !self.has_retirement_work()
+        !self.active
+            && !self.runtime_bar1_reserved
+            && !self.has_retirement_work()
+            && !crate::gpu::pramin_is_dirty(self.pci)
     }
 
     fn has_retirement_work(&self) -> bool {
@@ -13397,17 +13548,27 @@ impl LiveEngine {
 
     #[inline(never)]
     fn pramin_read32_checked(&self, phys: u64) -> Option<u32> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32)?;
         let window = (phys >> 16) as u32;
         let word = self.write_pascal_register(PRAMIN_WIN_REG, window).ok()
             .filter(|_| self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(window))
             .and_then(|_| self.read_pci_checked(PRAMIN_BASE + (phys & 0xffff)));
-        self.write_pascal_register(PRAMIN_WIN_REG, saved).ok()?;
-        (self.read_pri_register(PRAMIN_WIN_REG as u32) == Some(saved)).then_some(word).flatten()
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
+            return None;
+        }
+        word
     }
 
     #[inline(never)]
     fn pramin_zero_pascal_checked(&self, phys: u64, bytes: u64) -> Result<(), i32> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(-5)?;
         let saved = self.read_pri_register(PRAMIN_WIN_REG as u32).ok_or(-5)?;
         let result = (|| {
             let mut selected = None;
@@ -13425,8 +13586,13 @@ impl LiveEngine {
             }
             Ok(())
         })();
-        self.write_pascal_register(PRAMIN_WIN_REG, saved)?;
-        if self.read_pri_register(PRAMIN_WIN_REG as u32) != Some(saved) {
+        if !crate::gpu::pramin_verify_restore(
+            self.pci,
+            &mut (),
+            saved,
+            |(), w| self.write_pascal_register(PRAMIN_WIN_REG, w).is_ok(),
+            |()| self.read_pri_register(PRAMIN_WIN_REG as u32),
+        ) {
             return Err(-5);
         }
         result
@@ -13719,6 +13885,41 @@ impl LiveEngine {
         result
     }
 
+    /// Clear runlist state with scalar volatile stores so optimized code
+    /// cannot introduce a forbidden out-of-line `memset` call into the kernel object.
+    #[inline(never)]
+    fn clear_runlist_state(&mut self) {
+        for index in 0..MAX_RUNLISTS {
+            unsafe {
+                core::ptr::write_volatile(&mut self.runlist_bufs[index][0], 0);
+                core::ptr::write_volatile(&mut self.runlist_bufs[index][1], 0);
+                core::ptr::write_volatile(&mut self.runlist_flip[index], 0);
+                core::ptr::write_volatile(&mut self.runlist_pending[index][0], false);
+                core::ptr::write_volatile(&mut self.runlist_pending[index][1], false);
+            }
+        }
+    }
+
+    /// Aborts a Maxwell legacy activation before the engine is published. A failed
+    /// PRAMIN restore keeps the PCI identity attached so `available()` quarantines
+    /// this slot until the shared PRAMIN recovery path clears the dirty latch.
+    fn abort_maxwell_legacy_activation(
+        &mut self,
+        initial_cursor: u64,
+        error: i32,
+    ) -> Result<(), i32> {
+        self.active = false;
+        self.vram_cursor = initial_cursor;
+        self.dummy_page = 0;
+        self.gr_ctx_vram = 0;
+        self.clear_runlist_state();
+        if !crate::gpu::pramin_is_dirty(self.pci) {
+            self.pci = core::ptr::null_mut();
+            self.gpu_id = 0;
+        }
+        Err(error)
+    }
+
     /// Activates the live engine for a Maxwell (`GM107`–`GM206`) or Pascal (`GP100`–`GP108`)
     /// GPU using `nv_rs_core::gpu::legacy_hal`.
     #[inline(never)]
@@ -13761,6 +13962,12 @@ impl LiveEngine {
         self.vram_cursor_init = cursor;
         self.vram_arena_top = cursor;
         self.free_blocks.clear_and_free();
+        if profile.id.is_maxwell() && crate::gpu::pramin_is_dirty(pci) {
+            self.active = false;
+            // Retain the PCI identity and GPU ID: the pool must not recycle this
+            // engine slot until the common adapter-start recovery clears PRAMIN.
+            return Err(-16);
+        }
         if vram_probed {
             if let Err(error) = self.init_pascal_userd_bar1(profile.id) {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_0074, error as u32) };
@@ -13801,25 +14008,22 @@ impl LiveEngine {
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
-            self.pramin_zero(dummy, 0x1000);
+            if profile.id.is_maxwell() {
+                if let Err(st) = self.pramin_zero_checked(dummy, 0x1000) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0075, st.0 as u32) };
+                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
+                }
+            } else {
+                self.pramin_zero(dummy, 0x1000);
+            }
             self.dummy_page = dummy;
         }
         let runlist_saved_cursor = self.vram_cursor;
-        for rl in 0..MAX_RUNLISTS {
-            for b in 0..2 {
-                self.runlist_bufs[rl][b] = core::hint::black_box(0);
-            }
-            self.runlist_flip[rl] = 0;
-            self.runlist_pending[rl] = [false; 2];
-        }
+        self.clear_runlist_state();
         for rl in 0..MAX_RUNLISTS {
             for b in 0..2 {
                 let Some(addr) = self.alloc_vram(RUNLIST_BYTES, 0x1000) else {
-                    for clear_rl in 0..MAX_RUNLISTS {
-                        for clear_b in 0..2 {
-                            self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                        }
-                    }
+                    self.clear_runlist_state();
                     self.vram_cursor = runlist_saved_cursor;
                     if self.has_pascal_userd_bar1() {
                         let _ = self.restore_pascal_userd_bar1();
@@ -13842,11 +14046,7 @@ impl LiveEngine {
         if profile.id.is_maxwell()
             && main_sz.div_ceil(0x1000) > (MAXWELL_TSG_CTX_VA_STRIDE / 0x1000)
         {
-            for clear_rl in 0..MAX_RUNLISTS {
-                for clear_b in 0..2 {
-                    self.runlist_bufs[clear_rl][clear_b] = core::hint::black_box(0);
-                }
-            }
+            self.clear_runlist_state();
             self.vram_cursor = runlist_saved_cursor;
             if self.has_pascal_userd_bar1() {
                 let _ = self.restore_pascal_userd_bar1();
@@ -13878,7 +14078,14 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         if let Some(ctx_vram) = self.alloc_vram(main_sz, 0x1000) {
-            self.pramin_zero(ctx_vram, main_sz);
+            if profile.id.is_maxwell() {
+                if let Err(st) = self.pramin_zero_checked(ctx_vram, main_sz) {
+                    unsafe { nv_rs_bringup_note(pci, 0x4c47_0076, st.0 as u32) };
+                    return self.abort_maxwell_legacy_activation(cursor, st.0 as i32);
+                }
+            } else {
+                self.pramin_zero(ctx_vram, main_sz);
+            }
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
@@ -16171,13 +16378,23 @@ impl Engine for LiveEngine {
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         };
+        if self.arch_mode.is_maxwell() {
+            // Do not publish either buffer until both pages are initialized and posted
+            // PRAMIN writes have drained. On failure keep allocations consumed rather
+            // than returning potentially dirty pages to the free pool.
+            self.pramin_zero_checked(b0, 0x1000)?;
+            self.pramin_zero_checked(b1, 0x1000)?;
+            self.flush_bus_checked()?;
+        } else {
+            self.pramin_zero(b0, 0x1000);
+            self.pramin_zero(b1, 0x1000);
+            self.flush_bus();
+        }
         if self.raw_method_bufs.push((group, [b0, b1])).is_none() {
             self.release_block(b1);
             self.release_block(b0);
             return Err(status::NO_MEMORY);
         }
-        self.pramin_zero(b0, 0x1000);
-        self.pramin_zero(b1, 0x1000);
         Ok([b0, b1])
     }
 
@@ -16234,8 +16451,14 @@ impl Engine for LiveEngine {
 
     fn instance_alloc(&mut self, _gpu: u32, _channel: u32) -> Result<Instance, NvStatus> {
         let addr = self.alloc_block().ok_or(status::NO_MEMORY)?;
-        self.pramin_zero(addr, 0x1000);
-        self.flush_bus();
+        if self.arch_mode.is_maxwell() {
+            // Instance memory is consumed by PFIFO only after the checked zero and flush.
+            self.pramin_zero_checked(addr, 0x1000)?;
+            self.flush_bus_checked()?;
+        } else {
+            self.pramin_zero(addr, 0x1000);
+            self.flush_bus();
+        }
         Ok(Instance {
             address: addr,
             aperture: Aperture::Video,
@@ -16304,7 +16527,21 @@ impl Engine for LiveEngine {
 
     fn instance_begin(&mut self, _gpu: u32, _instance: Instance, _phase: Phase) -> NvStatus {
         if self.pramin_depth == 0 {
-            self.saved_pramin = self.rd32(PRAMIN_WIN_REG);
+            // Serialize the saved-window read against display/RMAPI PRAMIN users.
+            // The individual instance reads/writes take their own short lock, so
+            // this guard must not be retained across the whole instance transaction.
+            let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) else {
+                return status::INVALID_STATE;
+            };
+            let Ok(saved) = self.pci_read32_checked(PRAMIN_WIN_REG) else {
+                return status::INVALID_STATE;
+            };
+            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+                return status::INVALID_STATE;
+            }
+            self.saved_pramin = saved;
+        } else if crate::gpu::pramin_is_dirty(self.pci) {
+            return status::INVALID_STATE;
         }
         self.pramin_depth += 1;
         status::OK
@@ -16314,7 +16551,18 @@ impl Engine for LiveEngine {
         self.flush_bus();
         self.pramin_depth = self.pramin_depth.saturating_sub(1);
         if self.pramin_depth == 0 {
-            self.wr32(PRAMIN_WIN_REG, self.saved_pramin);
+            // The instance operations use per-call PRAMIN guards. Reacquire the
+            // same leaf mutex around the final saved-window restoration so it
+            // cannot race a concurrent display or RMAPI transaction.
+            if let Some(_pramin) = crate::gpu::pramin_try_lock(self.pci) {
+                let _ = crate::gpu::pramin_verify_restore(
+                    self.pci,
+                    &mut (),
+                    self.saved_pramin,
+                    |(), w| self.pci_write32_checked(PRAMIN_WIN_REG, w).is_ok(),
+                    |()| self.pci_read32_checked(PRAMIN_WIN_REG).ok(),
+                );
+            }
         }
     }
 
@@ -16325,13 +16573,18 @@ impl Engine for LiveEngine {
         offset: u32,
         bytes: u32,
     ) -> NvStatus {
-        self.pramin_zero(instance.address + u64::from(offset), u64::from(bytes));
-        status::OK
+        if (bytes & 3) != 0 {
+            return status::INVALID_ARGUMENT;
+        }
+        self.pramin_zero_checked(instance.address + u64::from(offset), u64::from(bytes))
+            .map_or_else(|st| st, |_| status::OK)
     }
 
     fn instance_write(&mut self, _gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
         for &(offset, val) in words {
-            self.pramin_write32(instance.address + u64::from(offset), val);
+            if let Err(st) = self.pramin_write32_checked(instance.address + u64::from(offset), val) {
+                return st;
+            }
         }
         status::OK
     }
@@ -16349,9 +16602,8 @@ impl Engine for LiveEngine {
         } else {
             value
         };
-        self.pramin_write32(base, value as u32);
-        self.pramin_write32(base + 4, (value >> 32) as u32);
-        status::OK
+        self.pramin_write64_checked(base, value)
+            .map_or_else(|(st, _may_have_stored)| st, |_| status::OK)
     }
 
     fn instance_flush(&mut self, _gpu: u32, _instance: Instance) {
@@ -16367,9 +16619,12 @@ impl Engine for LiveEngine {
         set: u32,
     ) -> NvStatus {
         let addr = instance.address + u64::from(offset);
-        let cur = self.pramin_read32(addr);
-        self.pramin_write32(addr, (cur & !clear) | set);
-        status::OK
+        let cur = match pramin_read32_checked_pci(self.pci, addr) {
+            Ok(value) => value,
+            Err(st) => return st,
+        };
+        self.pramin_write32_checked(addr, (cur & !clear) | set)
+            .map_or_else(|st| st, |_| status::OK)
     }
 
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
@@ -16435,8 +16690,13 @@ impl Engine for LiveEngine {
                 return status::INVALID_STATE;
             }
         } else {
-            self.pramin_zero(address, u64::from(bytes));
-            self.flush_bus();
+            if self
+                .pramin_zero_checked(address, u64::from(bytes))
+                .is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                return status::INVALID_STATE;
+            }
         }
         status::OK
     }

@@ -207,15 +207,41 @@ impl Bar1Io<'_, '_> {
     /// A word of framebuffer memory through the PRAMIN window, with the
     /// window register put back.
     fn pramin(&mut self, address: u64, store: Option<u32>) -> Result<u32, NvStatus> {
+        let pci = self.pci();
+        let _pramin = crate::gpu::pramin_try_lock(pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let saved = self.registers.read32(PRAMIN_WINDOW_REGISTER)?;
-        self.registers
-            .write32(PRAMIN_WINDOW_REGISTER, (address >> 16) as u32)?;
+        if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(saved) {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
         let offset = PRAMIN + (address & 0xffff) as u32;
-        let outcome = match store {
-            Some(value) => self.registers.write32(offset, value).map(|()| value),
-            None => self.registers.read32(offset),
-        };
-        self.registers.write32(PRAMIN_WINDOW_REGISTER, saved)?;
+        let outcome = (|| {
+            let window = (address >> 16) as u32;
+            self.registers.write32(PRAMIN_WINDOW_REGISTER, window)?;
+            let readback = self.registers.read32(PRAMIN_WINDOW_REGISTER)?;
+            if readback != window || nv_rs_core::gpu::bar0_poll::is_pri_fault_word(readback) {
+                return Err(NvStatus::INVALID_LOCK_STATE);
+            }
+            match store {
+                Some(value) => self.registers.write32(offset, value).map(|()| value),
+                None => {
+                    let value = self.registers.read32(offset)?;
+                    if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(value) {
+                        return Err(NvStatus::INVALID_LOCK_STATE);
+                    }
+                    Ok(value)
+                }
+            }
+        })();
+        let restored = crate::gpu::pramin_verify_restore(
+            pci,
+            &mut self.registers,
+            saved,
+            |regs, value| regs.write32(PRAMIN_WINDOW_REGISTER, value).is_ok(),
+            |regs| regs.read32(PRAMIN_WINDOW_REGISTER).ok(),
+        );
+        if !restored {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
         outcome
     }
 }
@@ -990,15 +1016,52 @@ struct PraminBar1Io<'a> {
 
 #[cfg(not(nv_rs_edu_guest))]
 impl PraminBar1Io<'_> {
-    fn restore_window(&mut self) -> Result<(), NvStatus> {
+    fn restore_window_locked(&mut self) -> Result<(), NvStatus> {
         if let Some(saved) = *self.saved_window {
-            pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), saved)?;
+            let restored = crate::gpu::pramin_verify_restore(
+                self.pci,
+                &mut (),
+                saved,
+                |(), value| pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), value).is_ok(),
+                |()| read_pri32(self.pci, PRAMIN_WINDOW_REGISTER).ok(),
+            );
+            if !restored {
+                // Keep the original selector so a later recovery attempt can
+                // retry restoration after the shared dirty latch is cleared.
+                return Err(NvStatus::INVALID_LOCK_STATE);
+            }
             *self.saved_window = None;
         }
         Ok(())
     }
 
+    fn restore_window(&mut self) -> Result<(), NvStatus> {
+        let saved = *self.saved_window;
+        if saved.is_none() && !crate::gpu::pramin_is_dirty(self.pci) {
+            return Ok(());
+        }
+        // This is the retry path after a failed restore. Unlike the normal
+        // checked lock, recovery must be allowed to acquire the leaf mutex
+        // while the sticky dirty latch is set.
+        let target = saved.unwrap_or(0);
+        let restored = crate::gpu::pramin_recover_window(
+            self.pci,
+            &mut (),
+            target,
+            |(), value| {
+                pci_write32_checked(self.pci, u64::from(PRAMIN_WINDOW_REGISTER), value).is_ok()
+            },
+            |()| read_pri32(self.pci, PRAMIN_WINDOW_REGISTER).ok(),
+        );
+        if !restored {
+            return Err(NvStatus::INVALID_LOCK_STATE);
+        }
+        *self.saved_window = None;
+        Ok(())
+    }
+
     fn write_words(&mut self, offset: u32, words: impl Iterator<Item = u32>) -> Result<(), NvStatus> {
+        let _pramin = crate::gpu::pramin_try_lock(self.pci).ok_or(NvStatus::INVALID_LOCK_STATE)?;
         let relative = offset.checked_sub(BAR2_BASE_RUNTIME).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let page = self.pages.get((u64::from(relative) / PAGE) as usize).ok_or(NvStatus::INVALID_ARGUMENT)?;
         let window = u64::from(PRAMIN_WINDOW_REGISTER);
@@ -1008,13 +1071,18 @@ impl PraminBar1Io<'_> {
         let address = page + (u64::from(relative) % PAGE);
         let start = u64::from(PRAMIN) + (address & 0xffff);
         let written = (|| {
-            pci_write32_checked(self.pci, window, (address >> 16) as u32)?;
+            let selected = (address >> 16) as u32;
+            pci_write32_checked(self.pci, window, selected)?;
+            let readback = read_pri32(self.pci, PRAMIN_WINDOW_REGISTER)?;
+            if readback != selected {
+                return Err(NvStatus::INVALID_LOCK_STATE);
+            }
             for (i, word) in words.enumerate() {
                 pci_write32_checked(self.pci, start + 4 * i as u64, word)?;
             }
             Ok(())
         })();
-        written.and(self.restore_window())
+        written.and(self.restore_window_locked())
     }
 }
 
@@ -1532,6 +1600,18 @@ mod runtime_hold_tests {
             assert_eq!(*io.saved_window, None);
             assert_eq!(fixture_vram_window_value(), valid);
             assert_eq!(fixture_vram_word(pages[0]), 0x1234);
+
+            // A failed earlier restore leaves a saved selector and sets the
+            // shared dirty latch. Cleanup must use the recovery lock (which
+            // deliberately works while dirty), then clear the saved token.
+            *io.saved_window = Some(valid);
+            crate::gpu::pramin_set_dirty(pci, true);
+            pci_write32_checked(pci, u64::from(PRAMIN_WINDOW_REGISTER), 0).unwrap();
+            assert!(crate::gpu::pramin_is_dirty(pci));
+            io.restore_window().unwrap();
+            assert_eq!(*io.saved_window, None);
+            assert_eq!(fixture_vram_window_value(), valid);
+            assert!(!crate::gpu::pramin_is_dirty(pci));
 
             fixture_vram_disable();
             fixture_fault_size_unlock();
