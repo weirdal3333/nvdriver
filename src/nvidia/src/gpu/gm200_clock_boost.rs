@@ -2435,7 +2435,7 @@ pub fn boost_gm200_clocks_mode_napll_ov(
             Gm200ClockMode::GpcPllNoMclk { .. } | Gm200ClockMode::GpcPllSdm { .. },
             Some((limits, plan)),
         ) => Some((plan.coeff, Some((limits, plan.ref_khz)), plan.sdm_din)),
-        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None, None)), 
+        (Gm200ClockMode::LegacyFullWithMclk, _) => Some((GPC_COEFF_1012_MHZ, None, None)),
         _ => None,
     };
 
