@@ -4423,7 +4423,12 @@ fn prom_bit_perf_v2_token_for_slot(
         if raw_ptr == 0 || raw_ptr >= PROM_BYTES || size > PROM_BYTES - raw_ptr {
             continue;
         }
-        let dptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
+        let Some(dptr) = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta) else {
+            continue;
+        };
+        if size > PROM_BYTES - dptr {
+            continue;
+        }
         return Some((dptr, image0_end, expansion_delta));
     }
     None
@@ -6747,6 +6752,56 @@ mod tests {
         prom[0x38a] = 5;
         prom[0x380] = 0x20;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+    }
+
+    #[test]
+    fn prom_bit_perf_v2_token_skips_unmappable_later_token() {
+        extern crate std;
+
+        let mut prom = std::vec![0u8; PROM_BYTES as usize];
+
+        // First PCI ROM image ends at 0x400; a chained UEFI image adds an expansion
+        // delta large enough to make a later BIT token's remapped pointer out of range.
+        prom[0x00..0x02].copy_from_slice(&[0x55, 0xaa]);
+        prom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+        prom[0x40..0x44].copy_from_slice(b"PCIR");
+        prom[0x50..0x52].copy_from_slice(&0x0002u16.to_le_bytes());
+        prom[0x54] = 0x00;
+        prom[0x55] = 0x00;
+
+        prom[0x400..0x402].copy_from_slice(&[0x55, 0xaa]);
+        prom[0x418..0x41a].copy_from_slice(&0x0040u16.to_le_bytes());
+        prom[0x440..0x444].copy_from_slice(b"PCIR");
+        prom[0x450..0x452].copy_from_slice(&0xffffu16.to_le_bytes());
+        prom[0x454] = 0x03;
+        prom[0x455] = 0x80;
+
+        // The earlier token points inside image 0. The later, otherwise bounded token
+        // points into the chained image and cannot be remapped into the PROM window.
+        prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x108] = 12;
+        prom[0x109] = 6;
+        prom[0x10a] = 2;
+        let sum = prom[0x100..0x10b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x10b] = sum.wrapping_neg();
+        prom[0x10c..0x112].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x80, 0x00]);
+        prom[0x112..0x118].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x00, 0x05]);
+
+        let got = prom_bit_perf_v2_token_for_slot(
+            &mut |addr| {
+                let off = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes([
+                    prom[off],
+                    prom[off + 1],
+                    prom[off + 2],
+                    prom[off + 3],
+                ])
+            },
+            0x2c,
+        );
+        assert_eq!(got, Some((0x80, 0x400, 0xffff * 512)));
     }
 
     #[test]
