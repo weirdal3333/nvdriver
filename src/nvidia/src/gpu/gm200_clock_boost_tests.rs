@@ -1847,13 +1847,9 @@ fn m40_napll_dfs_sequence_and_fail_closed() {
         restore_gm200_clocks(&mut sdm, &mut sdm_saved, |_| {}),
         Ok(())
     );
-    let mut sdm_expected = sdm_snap.clone();
-    // DFS_CAL_DONE (bit 31) is hardware read-only and may clear when EN_DFS is disabled.
-    sdm_expected.insert(
-        GPC_DVFS1,
-        *sdm_expected.get(&GPC_DVFS1).unwrap() & !GPC_DVFS1_DFS_CAL_DONE,
-    );
-    assert_eq!(sdm.regs, sdm_expected);
+    // Restoring the original EN_DFS state makes the mock's read-only DFS_CAL_DONE status
+    // return to its original value, so the entire register snapshot must match exactly.
+    assert_eq!(sdm.regs, sdm_snap);
 
     // Fractional mode refuses an unapproved low VID0 before writing any registers.
     let mut sdm_low_v = MockNapllRegs::new(0x3c);
