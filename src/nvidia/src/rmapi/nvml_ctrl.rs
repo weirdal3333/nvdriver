@@ -4409,7 +4409,9 @@ fn prom_bit_perf_v2_token_for_slot(
 
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
     for i in (0..tok_cnt).rev() {
-        let p = bit_off.checked_add(hdr_sz)?.checked_add(i.checked_mul(tok_sz)?)?;
+        let p = bit_off
+            .checked_add(hdr_sz)?
+            .checked_add(i.checked_mul(tok_sz)?)?;
         if prom_u8(rd32, p) != TOKEN_PERF || prom_u8(rd32, p + 1) != 2 {
             continue;
         }
@@ -4537,9 +4539,8 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
             continue;
         }
         let raw_port = prom_u32(&mut rd32, port_off);
-        let Some(port) =
-            crate::gpu::rom_dcb::DcbI2cEntry::decode_for_version(ports_ver, raw_port)
-                .pmgr_i2c_port()
+        let Some(port) = crate::gpu::rom_dcb::DcbI2cEntry::decode_for_version(ports_ver, raw_port)
+            .pmgr_i2c_port()
         else {
             continue;
         };
