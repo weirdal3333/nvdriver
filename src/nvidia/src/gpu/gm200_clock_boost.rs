@@ -225,6 +225,9 @@ pub enum Gm200ClockMode {
     /// `3`: upstream PR #1602 GTX 980 Ti path including direct CPU `REFMPLL` `405 -> 486 MHz`.
     /// Explicitly refused on Tesla M40 (`PCI device 0x17fd`).
     LegacyFullWithMclk,
+    /// `4`: Tesla M40-only fractional GPCPLL using the signed Maxwell SDM divider. The
+    /// selected integer N and SDM byte are VBIOS/voltage checked and restored on teardown.
+    GpcPllSdm { requested_gpc_khz: u32 },
 }
 
 impl Gm200ClockMode {
@@ -236,6 +239,7 @@ impl Gm200ClockMode {
             1 => Some(Self::OneSrcOnly),
             2 => Some(Self::GpcPllNoMclk { requested_gpc_khz }),
             3 => Some(Self::LegacyFullWithMclk),
+            4 => Some(Self::GpcPllSdm { requested_gpc_khz }),
             _ => None,
         }
     }
@@ -279,7 +283,9 @@ pub struct GpcVbiosLimits {
     pub volt_pwm: Option<VbiosVoltPwmV50>,
 }
 
-/// Verified integer `GPCPLL` plan derived strictly from [`GpcVbiosLimits`].
+/// Verified `GPCPLL` plan derived strictly from [`GpcVbiosLimits`].
+/// `sdm_din` is None for the integer-only path and Some(signed 8-bit value) when Maxwell
+/// fractional SDM is enabled in `GPCPLL_DVFS1`/`GPCPLL_CFG2`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GpcPllPlan {
     pub coeff: u32,
@@ -293,6 +299,7 @@ pub struct GpcPllPlan {
     pub clamped_from_khz: u32,
     pub cap_khz: u32,
     pub record_index: u8,
+    pub sdm_din: Option<i8>,
 }
 
 /// Reason `GPCPLL` planning or coefficient validation refused a configuration.
@@ -313,6 +320,9 @@ pub enum GpcPlanError {
     },
     PlOutOfRange {
         pl: u8,
+    },
+    SdmOutOfRange {
+        sdm_din: i8,
     },
     UOutOfRange {
         u_khz: u32,
@@ -516,6 +526,7 @@ pub fn plan_gpc_pll_coeff(
                             clamped_from_khz,
                             cap_khz,
                             record_index,
+                            sdm_din: None,
                         });
                     }
                 }
