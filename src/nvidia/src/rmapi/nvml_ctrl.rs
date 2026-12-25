@@ -4388,10 +4388,6 @@ pub struct VbiosIna3221 {
     pub shunts_fxp8_8: [u16; 3],
 }
 
-/// Reads the primary TI INA3221 power monitor's PMGR I2C port, 7-bit address, and
-/// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
-/// reads with no stack ROM buffer.
-#[inline(never)]
 /// Selects the last usable BIT 'P' v2 token that contains the requested slot.
 ///
 /// This mirrors the upstream bounded-token admission: validate the complete directory,
@@ -4431,6 +4427,10 @@ fn prom_bit_perf_v2_token_for_slot(
     None
 }
 
+/// Reads the primary TI INA3221 power monitor's PMGR I2C port, 7-bit address, and
+/// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
+/// reads with no stack ROM buffer.
+#[inline(never)]
 pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
     const PWR_SENSORS_SLOT: u32 = 0x28;
     const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
