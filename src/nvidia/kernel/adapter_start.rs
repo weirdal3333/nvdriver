@@ -5256,6 +5256,7 @@ fn poll_legacy_ina3221(
                     code: 7,
                     override_rb: 0,
                     retryable: false,
+                    scan_notes: None,
                 };
             }
             let mw = (100..=450_000)
