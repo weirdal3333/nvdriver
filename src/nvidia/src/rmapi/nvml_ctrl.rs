@@ -6792,12 +6792,7 @@ mod tests {
         let got = prom_bit_perf_v2_token_for_slot(
             &mut |addr| {
                 let off = (addr - PROM_BASE) as usize;
-                u32::from_le_bytes([
-                    prom[off],
-                    prom[off + 1],
-                    prom[off + 2],
-                    prom[off + 3],
-                ])
+                u32::from_le_bytes([prom[off], prom[off + 1], prom[off + 2], prom[off + 3]])
             },
             0x2c,
         );
