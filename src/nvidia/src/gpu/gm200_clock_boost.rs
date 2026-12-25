@@ -2449,18 +2449,16 @@ pub fn boost_gm200_clocks_mode_napll_ov(
         {
             // Match `_nv019845rm`/`_nv019846rm` on the NAPLL path: keep `EN_SDM` (bit 29) enabled
             // and keep bit 26 intact while clearing `EN_DFS`/`field_0xb_bit9` prior to cal.
-            let target_dvfs1 = if napll_coeff.is_some() {
+            let target_dvfs1 = if napll_coeff.is_some() || target_sdm_din.is_some() {
+                // Both NAPLL/DFS and static SDM must preserve unrelated GM200 control bits
+                // (including bit 26/28) while clearing DFS calibration state and selecting
+                // the stock DFS coefficient fields. Static SDM leaves EN_DFS disabled.
                 (orig_gpc_dvfs1
                     & !(GPC_DVFS1_EN_DFS | GPC_DVFS1_FIELD_B_BIT9 | GPC_DVFS1_DFS_COEFF_MASK))
                     | GPC_DVFS1_EN_SDM
                     | GPC_DVFS1_DFS_COEFF_STOCK
             } else {
-                let base = orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK;
-                if target_sdm_din.is_some() {
-                    base | GPC_DVFS1_EN_SDM
-                } else {
-                    base
-                }
+                orig_gpc_dvfs1 & GPC_DVFS1_NON_ADAPTIVE_MASK
             };
             // Preserve `0x137000[31:2]` (specifically bit 5 `0x20` PLL detector on M40) on the
             // NAPLL, OC, and fractional-SDM paths.
