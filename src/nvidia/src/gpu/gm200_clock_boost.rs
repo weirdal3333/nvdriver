@@ -2909,10 +2909,15 @@ pub fn enable_m40_hub_plls_mode(
 
     macro_rules! rollback_hub {
         ($code:expr) => {{
-            if !restore_m40_hub_plls(io, &mut saved, &mut delay_us) {
-                note(0x4c47_04df, 0x80ff_0000 | $code);
-            }
+            let rollback_ok = restore_m40_hub_plls(io, &mut saved, &mut delay_us);
             note(0x4c47_04df, $code);
+            if !rollback_ok {
+                note(0x4c47_04df, 0x80ff_0000 | $code);
+                // Preserve the fact that a partial hub clock state may remain.
+                // The kernel owner keeps VID0 elevated and refuses close/reset
+                // until the hardware has been safely power-cycled.
+                return Err(0x8000_0000 | $code);
+            }
             return Err($code);
         }};
     }
