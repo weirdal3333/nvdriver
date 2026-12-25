@@ -5753,15 +5753,18 @@ fn prepare_gm200_m40_memclk_prerequisites(
     // RAMCFG=7 selects the 1300-4100 MHz Bank 2 shadow. Cold SBR only
     // initialized Bank 0; initialize Bank 2 before UP_STEPS selects it.
     if ramcfg_strap == 7 {
-        static BANK2_REGS: [(u32, u32); 8] = [
-            (0x10_f67c, 0xffff_0000),
-            (0x10_f708, 0x0003_0660),
-            (0x10_f6a0, 0x0000_0000),
-            (0x10_f6a4, 0x0000_0000),
-            (0x10_f6a8, 0x0303_0303),
-            (0x10_f6ac, 0x0303_0303),
-            (0x10_f6b0, 0x0000_0000),
-            (0x10_f6b4, 0x0000_0000),
+        static BANK2_REGS: [(u32, u32, u32); 8] = [
+            // FBIO readback forces reserved bits 31 and 23 low. The cold
+            // value 0x7f7f0000 therefore already has every implemented bit
+            // set even though the stock write value is 0xffff0000.
+            (0x10_f67c, 0xffff_0000, 0x7f7f_0000),
+            (0x10_f708, 0x0003_0660, u32::MAX),
+            (0x10_f6a0, 0x0000_0000, u32::MAX),
+            (0x10_f6a4, 0x0000_0000, u32::MAX),
+            (0x10_f6a8, 0x0303_0303, u32::MAX),
+            (0x10_f6ac, 0x0303_0303, u32::MAX),
+            (0x10_f6b0, 0x0000_0000, u32::MAX),
+            (0x10_f6b4, 0x0000_0000, u32::MAX),
         ];
         let orig_65c = guard.read(0x10_f65c).unwrap_or(u32::MAX);
         unsafe { nv_rs_bringup_note(pci, 0x4c47_04b0, orig_65c) };
@@ -5783,7 +5786,7 @@ fn prepare_gm200_m40_memclk_prerequisites(
 
         let mut bi = 0usize;
         while bi < BANK2_REGS.len() {
-            let (reg, _) = BANK2_REGS[bi];
+            let (reg, _, _) = BANK2_REGS[bi];
             unsafe {
                 nv_rs_bringup_note(
                     pci,
@@ -5796,7 +5799,7 @@ fn prepare_gm200_m40_memclk_prerequisites(
 
         let mut wi = 0usize;
         while wi < BANK2_REGS.len() {
-            let (reg, val) = BANK2_REGS[wi];
+            let (reg, val, _) = BANK2_REGS[wi];
             if guard.write(reg, val).is_err() {
                 let _ = guard.write(0x10_f65c, orig_65c);
                 return Err(-5);
@@ -5806,12 +5809,15 @@ fn prepare_gm200_m40_memclk_prerequisites(
 
         let mut ri = 0usize;
         while ri < BANK2_REGS.len() {
-            let (reg, expected) = BANK2_REGS[ri];
+            let (reg, expected, readback_mask) = BANK2_REGS[ri];
             let actual = guard.read(reg).unwrap_or(u32::MAX);
             if ri < 4 {
                 unsafe { nv_rs_bringup_note(pci, 0x4c47_04b9 + ri as u32, actual) };
             }
-            if actual == u32::MAX || is_pri_fault_word(actual) || actual != expected {
+            if actual == u32::MAX
+                || is_pri_fault_word(actual)
+                || (actual & readback_mask) != (expected & readback_mask)
+            {
                 let _ = guard.write(0x10_f65c, orig_65c);
                 return Err(-5);
             }
