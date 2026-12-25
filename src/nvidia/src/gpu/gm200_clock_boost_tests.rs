@@ -1406,9 +1406,13 @@ fn m40_hub_plls_enable_restore_and_fail_closed() {
     // Hub teardown must restore only its SPPLL1 field and must not replay the
     // hub snapshot's earlier 540 MHz SPPLL0 divider over the core baseline.
     let mut shared_div = MockHubRegs::new(0x50);
-    let mut shared_saved =
-        enable_m40_hub_plls(&mut shared_div, PCI_DEVICE_TESLA_M40, |_| {}, &mut |_, _| {})
-            .expect("hub PLLs must enable with shared SYS divider");
+    let mut shared_saved = enable_m40_hub_plls(
+        &mut shared_div,
+        PCI_DEVICE_TESLA_M40,
+        |_| {},
+        &mut |_, _| {},
+    )
+    .expect("hub PLLs must enable with shared SYS divider");
     shared_div.regs.insert(SYS_ALT_DIV, 0x8710_0002);
     assert!(restore_m40_hub_plls(
         &mut shared_div,
