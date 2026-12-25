@@ -4392,15 +4392,50 @@ pub struct VbiosIna3221 {
 /// per-channel shunt resistances (mOhm) from VBIOS PROM tables through 32-bit BAR0
 /// reads with no stack ROM buffer.
 #[inline(never)]
-pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
+/// Selects the last usable BIT 'P' v2 token that contains the requested slot.
+///
+/// This mirrors the upstream bounded-token admission: validate the complete directory,
+/// require the slot to fit the token, validate the raw directory pointer and declared extent,
+/// then remap that pointer through the expansion-ROM layout.
+fn prom_bit_perf_v2_token_for_slot(
+    rd32: &mut impl FnMut(u64) -> u32,
+    min_size: u32,
+) -> Option<(u32, u32, u32)> {
     const TOKEN_PERF: u8 = 0x50;
+
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
+    let directory_end = bit_off
+        .checked_add(hdr_sz)?
+        .checked_add(tok_sz.checked_mul(tok_cnt)?)?;
+    if directory_end > PROM_BYTES {
+        return None;
+    }
+
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
+    for i in (0..tok_cnt).rev() {
+        let p = bit_off.checked_add(hdr_sz)?.checked_add(i.checked_mul(tok_sz)?)?;
+        if prom_u8(rd32, p) != TOKEN_PERF || prom_u8(rd32, p + 1) != 2 {
+            continue;
+        }
+        let size = u32::from(prom_u16(rd32, p + 2));
+        if size < min_size {
+            continue;
+        }
+        let raw_ptr = prom_bit_token_pointer(rd32, p, tok_sz);
+        if raw_ptr == 0 || raw_ptr >= PROM_BYTES || size > PROM_BYTES - raw_ptr {
+            continue;
+        }
+        let dptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
+        return Some((dptr, image0_end, expansion_delta));
+    }
+    None
+}
+
+pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
     const PWR_SENSORS_SLOT: u32 = 0x28;
     const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
     const PWR_DEV_CLASS_I2C: u8 = 0x01;
     const I2C_DEV_TYPE_INA3221: u8 = 0x4e;
-
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
 
     // 1. Locate DCB 4.x header (`0x36`), I2C port table (`DCB+0x04`), and I2C devices (`DCB+0x12`).
     let dcb = u32::from(prom_u16(&mut rd32, 0x36));
@@ -4443,124 +4478,106 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     let primary_i2c_port = u32::from(prom_u8(&mut rd32, i2c_ports + 4) & 0x0f);
     let secondary_i2c_port = u32::from(prom_u8(&mut rd32, i2c_ports + 5) & 0x0f);
 
-    // 2. Locate Power Sensors / Devices Table v2.0 at `BIT 'P'` slot `0x28`.
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
+    // 2. Use the last usable BIT 'P' v2 token containing Power Sensors slot 0x28.
+    let (dptr, image0_end, expansion_delta) =
+        prom_bit_perf_v2_token_for_slot(&mut rd32, PWR_SENSORS_SLOT + 4)?;
+    let raw_ptr = prom_u32(&mut rd32, dptr + PWR_SENSORS_SLOT);
+    let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
+    if ptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(&mut rd32, ptr);
+    let hsz = u32::from(prom_u8(&mut rd32, ptr + 1));
+    let esz = u32::from(prom_u8(&mut rd32, ptr + 2));
+    let ecnt = u32::from(prom_u8(&mut rd32, ptr + 3));
+    if ver < 0x20 || hsz < 4 || esz < 13 || ecnt == 0 || ecnt > 32 {
+        return None;
+    }
+
+    let mut idx = 0u32;
+    while idx < ecnt {
+        let eo = ptr.checked_add(hsz)?.checked_add(idx.checked_mul(esz)?)?;
+        idx += 1;
+        if eo.checked_add(13)? > PROM_BYTES {
+            break;
+        }
+        if (prom_u8(&mut rd32, eo) & 0x0f) != PWR_DEV_CLASS_I2C {
             continue;
         }
-        let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
+        let dev_idx = u32::from(prom_u8(&mut rd32, eo + 1));
+        if dev_idx >= devs_cnt {
+            continue;
+        }
+        let dev_off = i2c_devs
+            .checked_add(devs_hsz)?
+            .checked_add(dev_idx.checked_mul(devs_esz)?)?;
+        if dev_off.checked_add(4)? > PROM_BYTES {
+            continue;
+        }
+        if prom_u8(&mut rd32, dev_off) != I2C_DEV_TYPE_INA3221 {
+            continue;
+        }
+        let addr_8bit = prom_u8(&mut rd32, dev_off + 1);
+        let addr_7bit = addr_8bit >> 1;
+        if (addr_8bit & 1) != 0 || !(0x40..=0x43).contains(&addr_7bit) {
+            continue;
+        }
+        let logical_port = if (prom_u8(&mut rd32, dev_off + 2) & 0x10) != 0 {
+            secondary_i2c_port
+        } else {
+            primary_i2c_port
+        };
+        if logical_port == 0x0f || logical_port >= ports_cnt {
+            continue;
+        }
+        let port_off = i2c_ports
+            .checked_add(ports_hsz)?
+            .checked_add(logical_port.checked_mul(ports_esz)?)?;
+        if port_off.checked_add(4)? > PROM_BYTES {
+            continue;
+        }
+        let raw_port = prom_u32(&mut rd32, port_off);
+        let Some(port) =
+            crate::gpu::rom_dcb::DcbI2cEntry::decode_for_version(ports_ver, raw_port)
+                .pmgr_i2c_port()
+        else {
             continue;
         };
-        if size > PROM_BYTES - dptr || size < PWR_SENSORS_SLOT + 4 {
-            continue;
-        }
-        let raw_ptr = prom_u32(&mut rd32, dptr + PWR_SENSORS_SLOT);
-        let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
-        if ptr.checked_add(4)? > PROM_BYTES {
-            return None;
-        }
-        let ver = prom_u8(&mut rd32, ptr);
-        let hsz = u32::from(prom_u8(&mut rd32, ptr + 1));
-        let esz = u32::from(prom_u8(&mut rd32, ptr + 2));
-        let ecnt = u32::from(prom_u8(&mut rd32, ptr + 3));
-        if ver < 0x20 || hsz < 4 || esz < 13 || ecnt == 0 || ecnt > 32 {
-            return None;
-        }
-
-        let mut idx = 0u32;
-        while idx < ecnt {
-            let eo = ptr.checked_add(hsz)?.checked_add(idx.checked_mul(esz)?)?;
-            idx += 1;
-            if eo.checked_add(13)? > PROM_BYTES {
-                break;
-            }
-            if (prom_u8(&mut rd32, eo) & 0x0f) != PWR_DEV_CLASS_I2C {
-                continue;
-            }
-            let dev_idx = u32::from(prom_u8(&mut rd32, eo + 1));
-            if dev_idx >= devs_cnt {
-                continue;
-            }
-            let dev_off = i2c_devs
-                .checked_add(devs_hsz)?
-                .checked_add(dev_idx.checked_mul(devs_esz)?)?;
-            if dev_off.checked_add(4)? > PROM_BYTES {
-                continue;
-            }
-            if prom_u8(&mut rd32, dev_off) != I2C_DEV_TYPE_INA3221 {
-                continue;
-            }
-            let addr_8bit = prom_u8(&mut rd32, dev_off + 1);
-            let addr_7bit = addr_8bit >> 1;
-            if (addr_8bit & 1) != 0 || !(0x40..=0x43).contains(&addr_7bit) {
-                continue;
-            }
-            let logical_port = if (prom_u8(&mut rd32, dev_off + 2) & 0x10) != 0 {
-                secondary_i2c_port
-            } else {
-                primary_i2c_port
-            };
-            if logical_port == 0x0f || logical_port >= ports_cnt {
-                continue;
-            }
-            let port_off = i2c_ports
-                .checked_add(ports_hsz)?
-                .checked_add(logical_port.checked_mul(ports_esz)?)?;
-            if port_off.checked_add(4)? > PROM_BYTES {
-                continue;
-            }
-            let raw_port = prom_u32(&mut rd32, port_off);
-            let Some(port) =
-                crate::gpu::rom_dcb::DcbI2cEntry::decode_for_version(ports_ver, raw_port)
-                    .pmgr_i2c_port()
-            else {
-                continue;
-            };
-            // `_nv013039rm` `0x296f7d` / `_nv053413rm` `0x97ba1e..0x97bab2`: bit 8 of `d0`
-            // (`entry[2] & 0x01`) selects UFXP8.8 mOhm (`1/256 mOhm`, Pascal/Volta) vs
-            // integer mOhm (`0`, Maxwell). Normalize both encodings to UFXP8.8 mOhm.
-            let use_fxp8_8 = (prom_u8(&mut rd32, eo + 2) & 0x01) != 0;
-            let raw_shunts = [
-                prom_u16(&mut rd32, eo + 5),
-                prom_u16(&mut rd32, eo + 7),
-                prom_u16(&mut rd32, eo + 9),
-            ];
-            let mut shunts_fxp8_8 = [0u16; 3];
-            let mut valid = true;
-            let mut c = 0usize;
-            while c < 3 {
-                let raw = raw_shunts[c];
-                if use_fxp8_8 {
-                    if raw > 100u16 << 8 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw;
-                } else {
-                    if raw > 100 {
-                        valid = false;
-                    }
-                    shunts_fxp8_8[c] = raw.wrapping_shl(8);
+        // `_nv013039rm` `0x296f7d` / `_nv053413rm` `0x97ba1e..0x97bab2`: bit 8 of `d0`
+        // (`entry[2] & 0x01`) selects UFXP8.8 mOhm (`1/256 mOhm`, Pascal/Volta) vs
+        // integer mOhm (`0`, Maxwell). Normalize both encodings to UFXP8.8 mOhm.
+        let use_fxp8_8 = (prom_u8(&mut rd32, eo + 2) & 0x01) != 0;
+        let raw_shunts = [
+            prom_u16(&mut rd32, eo + 5),
+            prom_u16(&mut rd32, eo + 7),
+            prom_u16(&mut rd32, eo + 9),
+        ];
+        let mut shunts_fxp8_8 = [0u16; 3];
+        let mut valid = true;
+        let mut c = 0usize;
+        while c < 3 {
+            let raw = raw_shunts[c];
+            if use_fxp8_8 {
+                if raw > 100u16 << 8 {
+                    valid = false;
                 }
-                c += 1;
+                shunts_fxp8_8[c] = raw;
+            } else {
+                if raw > 100 {
+                    valid = false;
+                }
+                shunts_fxp8_8[c] = raw.wrapping_shl(8);
             }
-            let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
-            if valid && has_nonzero {
-                return Some(VbiosIna3221 {
-                    port,
-                    addr_7bit,
-                    shunts_fxp8_8,
-                });
-            }
+            c += 1;
         }
-        return None;
+        let has_nonzero = shunts_fxp8_8.iter().any(|&s| s > 0);
+        if valid && has_nonzero {
+            return Some(VbiosIna3221 {
+                port,
+                addr_7bit,
+                shunts_fxp8_8,
+            });
+        }
     }
     None
 }
@@ -6737,7 +6754,7 @@ mod tests {
         // DCB 4.1 -> I2C ports (4.1, port[0] = 0x1000_03e0 -> PMGR port 0),
         // DCB+0x12 I2C devices (4.0, dev[0] = 4e 80 00 00 -> INA3221 @ 7-bit 0x40, port 0),
         // BIT 'P' +0x28 Power Sensors (2.0, entry[0] = type 1, dev 0, shunts [5, 5, 5] mOhm).
-        let mut prom = [0u8; 0x600];
+        let mut prom = [0u8; 0x800];
         // DCB pointer at 0x36 -> 0x200
         prom[0x36..0x38].copy_from_slice(&0x0200u16.to_le_bytes());
         prom[0x200] = 0x41;
@@ -6766,16 +6783,21 @@ mod tests {
             0x00, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00,
         ]);
 
-        // BIT header at 0x1b0 with 1 token ('P' v2) and zero-sum checksum.
+        // BIT header at 0x1b0 with an earlier stale and a later usable 'P' v2 token.
         prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
         prom[0x1b8] = 12;
         prom[0x1b9] = 6;
-        prom[0x1ba] = 1;
+        prom[0x1ba] = 2;
         let sum = prom[0x1b0..0x1bb]
             .iter()
             .fold(0u8, |acc, &b| acc.wrapping_add(b));
         prom[0x1bb] = sum.wrapping_neg();
-        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x00, 0x03]);
+        // The first qualifying token is stale: its Power Sensors table header is invalid.
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x00, 0x05]);
+        // The last usable token is the actual table, in keeping with the upstream parser.
+        prom[0x1c2..0x1c8].copy_from_slice(&[b'P', 0x02, 0x30, 0x00, 0x00, 0x03]);
+        prom[0x528..0x52c].copy_from_slice(&0x0700u32.to_le_bytes());
+        prom[0x700..0x704].copy_from_slice(&[0x10, 0x04, 0x15, 0x01]);
 
         assert_eq!(
             read_prom_vbios_ina3221(prom_reader(&prom)),
