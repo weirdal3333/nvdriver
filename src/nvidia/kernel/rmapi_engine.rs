@@ -21567,6 +21567,42 @@ mod tests {
         assert!(!pramin_window_readback_matches(0xbadf_1234, expected));
     }
 
+    #[test]
+    fn pramin_copy_preserves_fault_pattern_words_as_vram_payload() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+
+        let src = 0x1_0000;
+        let dst = 0x2_0000;
+        let saved_window = 0x77;
+        let words = [
+            0xbad0_1234,
+            0xbadf_ffff,
+            u32::MAX,
+            0x1234_5678,
+            0xbad0_0000,
+            u32::MAX - 1,
+        ];
+        mock.with(|m| {
+            m.win = saved_window;
+            for (i, word) in words.into_iter().enumerate() {
+                m.vram.insert(src + i as u64 * 4, word);
+            }
+        });
+
+        assert_eq!(
+            eng.pramin_copy_checked(dst, src, (words.len() * 4) as u64),
+            Ok(())
+        );
+        mock.with(|m| {
+            for (i, word) in words.into_iter().enumerate() {
+                assert_eq!(m.vram.get(&(dst + i as u64 * 4)), Some(&word));
+            }
+            assert_eq!(m.win, saved_window, "PRAMIN selector must be restored");
+        });
+    }
+
     fn test_gv100_bar2_plan() -> nv_rs_core::mmu::bar2_setup::Plan {
         nv_rs_core::mmu::bar2_setup::Plan::new(nv_rs_core::mmu::bar2_setup::Inputs {
             visible_limit: 0x1ff_ffff,
