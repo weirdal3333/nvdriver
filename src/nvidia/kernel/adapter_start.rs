@@ -5686,6 +5686,152 @@ fn gm200_m40_read_activity_and_thermal(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn prepare_gm200_m40_memclk_prerequisites(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+    // The M40 GDDR5 cold state needs its VBIOS-derived M0205/M0209 training
+    // patterns loaded before the PMU H1/H2 training triggers are used.
+    let strap_raw = guard.read(0x10_1000).unwrap_or(u32::MAX);
+    if strap_raw == u32::MAX || is_pri_fault_word(strap_raw) {
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_0490, 0xdead_0002) };
+        return Err(-5);
+    }
+    let ramcfg_strap = (strap_raw & 0x3c) >> 2;
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04a0, ramcfg_strap) };
+    let train_res = {
+        let guard_cell = core::cell::RefCell::new(&mut *guard);
+        nv_rs_core::gpu::m40_memclk_up::init_train_patterns_from_prom(
+            ramcfg_strap,
+            &mut |addr| {
+                u32::try_from(addr)
+                    .ok()
+                    .and_then(|off| guard_cell.borrow_mut().read(off).ok())
+                    .unwrap_or(u32::MAX)
+            },
+            &mut |reg, val| guard_cell.borrow_mut().write(reg, val).is_ok(),
+        )
+    };
+    match train_res {
+        Ok(count) => unsafe { nv_rs_bringup_note(pci, 0x4c47_0490, count) },
+        Err(_) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_0490, 0xdead_0001) };
+            return Err(-5);
+        }
+    }
+
+    let idx_rb = guard.read(0x10_f968).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0491, idx_rb) };
+    if idx_rb == u32::MAX || is_pri_fault_word(idx_rb) {
+        return Err(-5);
+    }
+
+    // Match stock _nv045448rm/fbStateLoad: clear GDDR5 MR4 bits [10:9]
+    // (active-low RDCRC/WRCRC disable) before any MCLK change.
+    const FBPA_MR4: u32 = 0x10_f33c;
+    let orig_mr4 = guard.read(FBPA_MR4).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04c8, orig_mr4) };
+    if orig_mr4 == u32::MAX || is_pri_fault_word(orig_mr4) {
+        return Err(-5);
+    }
+    let new_mr4 = orig_mr4 & !0x0000_0600;
+    if new_mr4 != orig_mr4 && guard.write(FBPA_MR4, new_mr4).is_err() {
+        return Err(-5);
+    }
+    let rb_mr4 = guard.read(FBPA_MR4).unwrap_or(u32::MAX);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_04c9, rb_mr4) };
+    if rb_mr4 == u32::MAX
+        || is_pri_fault_word(rb_mr4)
+        || (rb_mr4 & 0x0000_0600) != 0
+        || (rb_mr4 & !0x0000_0600) != (new_mr4 & !0x0000_0600)
+    {
+        return Err(-5);
+    }
+
+    // RAMCFG=7 selects the 1300-4100 MHz Bank 2 shadow. Cold SBR only
+    // initialized Bank 0; initialize Bank 2 before UP_STEPS selects it.
+    if ramcfg_strap == 7 {
+        static BANK2_REGS: [(u32, u32); 8] = [
+            (0x10_f67c, 0xffff_0000),
+            (0x10_f708, 0x0003_0660),
+            (0x10_f6a0, 0x0000_0000),
+            (0x10_f6a4, 0x0000_0000),
+            (0x10_f6a8, 0x0303_0303),
+            (0x10_f6ac, 0x0303_0303),
+            (0x10_f6b0, 0x0000_0000),
+            (0x10_f6b4, 0x0000_0000),
+        ];
+        let orig_65c = guard.read(0x10_f65c).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04b0, orig_65c) };
+        if orig_65c == u32::MAX || is_pri_fault_word(orig_65c) {
+            return Err(-5);
+        }
+        let bank2_selector = (orig_65c & 0x0f) | 0x20;
+        if guard.write(0x10_f65c, bank2_selector).is_err() {
+            return Err(-5);
+        }
+        let selector_rb = guard.read(0x10_f65c).unwrap_or(u32::MAX);
+        if selector_rb == u32::MAX
+            || is_pri_fault_word(selector_rb)
+            || (selector_rb & 0x3f) != bank2_selector
+        {
+            let _ = guard.write(0x10_f65c, orig_65c);
+            return Err(-5);
+        }
+
+        let mut bi = 0usize;
+        while bi < BANK2_REGS.len() {
+            let (reg, _) = BANK2_REGS[bi];
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    0x4c47_04b1 + bi as u32,
+                    guard.read(reg).unwrap_or(u32::MAX),
+                );
+            }
+            bi += 1;
+        }
+
+        let mut wi = 0usize;
+        while wi < BANK2_REGS.len() {
+            let (reg, val) = BANK2_REGS[wi];
+            if guard.write(reg, val).is_err() {
+                let _ = guard.write(0x10_f65c, orig_65c);
+                return Err(-5);
+            }
+            wi += 1;
+        }
+
+        let mut ri = 0usize;
+        while ri < BANK2_REGS.len() {
+            let (reg, expected) = BANK2_REGS[ri];
+            let actual = guard.read(reg).unwrap_or(u32::MAX);
+            if ri < 4 {
+                unsafe { nv_rs_bringup_note(pci, 0x4c47_04b9 + ri as u32, actual) };
+            }
+            if actual == u32::MAX || is_pri_fault_word(actual) || actual != expected {
+                let _ = guard.write(0x10_f65c, orig_65c);
+                return Err(-5);
+            }
+            ri += 1;
+        }
+
+        if guard.write(0x10_f65c, orig_65c).is_err() {
+            return Err(-5);
+        }
+        let restored_65c = guard.read(0x10_f65c).unwrap_or(u32::MAX);
+        unsafe { nv_rs_bringup_note(pci, 0x4c47_04bd, restored_65c) };
+        if restored_65c != orig_65c {
+            return Err(-5);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn gm200_m40_run_memclk_locked(
     guard: &mut LockedGpuRegisters,
     store: &mut crate::gm200_pmu_script::StoreGuard,
@@ -6406,6 +6552,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         gm200_pmu
                             .save_layout_with_surface(layout, dmem_bytes, pmu_surface)
                             .map_err(|_| -5)?;
+                    }
+                    // Runtime MCLK switching moved out of cold POST and into the
+                    // governor. Restore the proven M40 GDDR5 training/MR4/Bank-2
+                    // prerequisites here, before runtime engines or the governor
+                    // can submit the first PMU memory-clock transition.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if pci_device == nv_rs_core::gpu::gm200_clock_boost::PCI_DEVICE_TESLA_M40
+                        && unsafe { nv_rs_gm200_memclk_auto() }
+                        && unsafe { nv_rs_gm200_memclk_mhz() } != 0
+                    {
+                        prepare_gm200_m40_memclk_prerequisites(pci, &mut guard)?;
                     }
                     gm200_fecs_ready = true;
                     runtime_vram_bytes =
