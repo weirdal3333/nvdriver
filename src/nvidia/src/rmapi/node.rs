@@ -9968,7 +9968,7 @@ mod version_negotiation_tests {
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
     }
-    
+
     #[test]
     fn close_full_drains_pending_dma_unmaps_and_releases_video_pin() {
         use crate::rmapi::channel::NoEngine;
@@ -10038,5 +10038,4 @@ mod version_negotiation_tests {
         );
         assert_eq!(node.classes.memory.export_pin_count(), 0);
     }
-
 }
