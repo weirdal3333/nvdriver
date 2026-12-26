@@ -6761,7 +6761,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        let freed = self.server.close_owner(owner, &mut bound);
+        // Freeing a client's last VA-space or channel can make DMA unmaps that were
+        // safely deferred during object destruction releasable. GPU detach already
+        // performs this final drain after channel retirement; file close must do the
+        // same or the last mapping pins can survive after the owning client is gone.
+        bound.drain_pending_unmap_cleanups();
+        freed
     }
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
@@ -9962,4 +9968,75 @@ mod version_negotiation_tests {
         assert!(find_os_record(&node, client_os_only, 99).is_none());
         assert!(find_os_record(&node, client_live, 88).is_some());
     }
+    
+    #[test]
+    fn close_full_drains_pending_dma_unmaps_and_releases_video_pin() {
+        use crate::rmapi::channel::NoEngine;
+        use crate::rmapi::memory::NoOs;
+
+        let mut node = ControlNode::<0, 0>::new();
+        let gpu = ga102_gpu();
+        let gpu_id = gpu.card.gpu_id;
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+
+        let owner = 0x5101u64;
+        let client = 0xc1d0_5101u32;
+        alloc_root(&mut node, owner, client);
+
+        let backing = Backing::Video {
+            offset: 0x1000_0000,
+            bytes: 0x1000,
+            page: 0x1000,
+            pte_kind: 0,
+            scatter_id: 0,
+        };
+        assert!(node.classes.memory.pin_export(gpu_id, backing));
+
+        let dma = 0xd00d_5101u32;
+        let va = 0x7000_0000u64;
+        node.classes
+            .record_dma_map(DmaMapRecord {
+                client,
+                dma,
+                memory: 0,
+                resolved_mem: 0,
+                gpu: gpu_id,
+                space_pdb: 0,
+                space_id: 0,
+                va,
+                size: 0x1000,
+                phys_gpu: gpu_id,
+                phys_size: 0x1000,
+                phys_backing: Some(backing),
+                pending_cleanup: true,
+                hw_mapped: false,
+                mem_mapper_cleanup: false,
+                dma_sparse: false,
+            })
+            .unwrap();
+
+        assert!(node
+            .classes
+            .has_overlapping_dma_map(client, dma, va, 0x1000));
+        assert!(node.classes.memory.has_backing_ref(gpu_id, backing));
+        assert_eq!(node.classes.memory.export_pin_count(), 1);
+
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        assert_eq!(node.close_full(&mut os, &mut engine, owner), 1);
+
+        assert!(
+            !node
+                .classes
+                .has_overlapping_dma_map(client, dma, va, 0x1000),
+            "the final close drain must retire pending DMA mappings"
+        );
+        assert!(
+            !node.classes.memory.has_backing_ref(gpu_id, backing),
+            "retiring the pending mapping must release its video backing pin"
+        );
+        assert_eq!(node.classes.memory.export_pin_count(), 0);
+    }
+
 }
